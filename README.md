@@ -4,7 +4,6 @@
 [![Security Scan](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/security.yml/badge.svg)](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/security.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](https://www.rust-lang.org/)
-[![GitHub Sponsors](https://img.shields.io/github/sponsors/hellqvio86?label=Sponsor&logo=github)](https://github.com/sponsors/hellqvio86)
 
 Open-source **Rust** Linux driver for the Goodix `27c6:533c` (`GF5288_GM168SEC_APP_13016`, 53xc family) USB fingerprint sensor found in the Dell XPS 15 9500 and related Dell laptops.
 
