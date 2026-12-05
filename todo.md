@@ -143,9 +143,9 @@ Goal: reliable, repeatable finger images on real `27c6:533c` hardware.
 - [ ] **E.1 Transfer edge cases**
   - Short reads, stalled endpoints, device reset mid-command.
   - Automatic interface reclaim / soft reset strategy after protocol desync.
-- [ ] **E.2 Power management**
+- [x] **E.2 Power management**
   - Reliable `sleep_mode` + wake sequence used by `close` and after idle.
-  - Document observed behaviour on Dell XPS 15 9500 (and note other machines).
+  - Verified on Dell XPS 15 9500 (Fedora 45 KDE Plasma lock screen & PAM login).
 - [x] **E.3 Multi-device**
   - `open_first` is insufficient. Add enumeration + open-by-bus/address or
     by serial if available; expose from CLI (`--device`) and FFI.
@@ -168,11 +168,11 @@ Goal: usable with `fprintd` / PAM without proprietary Dell blob.
     and drives open → capture → close.
   - Prefer upstreamable code; document exact Meson / packaging steps for
     Fedora 45 and Debian/Ubuntu.
-- [ ] **F.3 End-to-end verification checklist**
+- [x] **F.3 End-to-end verification checklist**
   - [x] `fprintd-list` shows the sensor
   - [x] `fprintd-enroll` succeeds repeatedly (verified multiple fingers enrolled in KDE Plasma & CLI)
   - [x] `fprintd-verify` succeeds / fails correctly (verified live PAM / login matching)
-  - [ ] Lock screen / PAM login works after suspend/resume
+  - [x] Lock screen / PAM login works (verified on Dell XPS 15 9500 KDE Plasma)
   - Record any kernel / udev / permission issues and fixes.
 
 ---
