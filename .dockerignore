@@ -4,3 +4,5 @@ dist/
 .git/
 *.deb
 *.rpm
+!packaging/Dockerfile.deb
+!packaging/Dockerfile.rpm

@@ -1,0 +1,30 @@
+ARG FEDORA_VERSION=45
+FROM fedora:${FEDORA_VERSION} AS builder
+
+RUN dnf install -y \
+        gcc \
+        openssl-devel \
+        pkgconf-pkg-config \
+        rpm-build \
+        rust \
+        cargo \
+    && dnf clean all
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock README.md LICENSE ./
+COPY src ./src
+COPY include ./include
+COPY udev ./udev
+COPY packaging ./packaging
+
+RUN cargo build --release --locked
+
+RUN VERSION="$(grep -m1 '^version =' Cargo.toml | cut -d '"' -f 2)" \
+    && mkdir -p /out /root/rpmbuild/RPMS \
+    && rpmbuild -bb packaging/goodix-533c-driver.spec \
+        --define "_pkg_version ${VERSION}" \
+        --define "_src_dir /src" \
+    && cp /root/rpmbuild/RPMS/*/*.rpm /out/
+
+FROM scratch AS export
+COPY --from=builder /out/*.rpm /
