@@ -133,12 +133,12 @@ make fmt
 
 ---
 
-## Support & Donate
-
-If this driver helps keep your laptop's fingerprint reader alive on Linux, consider sponsoring development on GitHub:
-
-[![Sponsor @hellqvio86](https://img.shields.io/badge/Sponsor-%40hellqvio86-ea4aaa?style=for-the-badge&logo=github-sponsors)](https://github.com/sponsors/hellqvio86)
-
 ## License
 
 Licensed under the [MIT License](LICENSE).
+
+<p align="right">
+  <a href="https://www.buymeacoffee.com/olofhellqvc">
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="48">
+  </a>
+</p>
