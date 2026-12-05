@@ -324,5 +324,74 @@ mod tests {
             decode_ack(&[CMD_NOP, 0x00]),
             Err(ProtocolError::InvalidAck(_))
         ));
+        assert!(matches!(decode_ack(&[]), Err(ProtocolError::InvalidAck(_))));
+        assert!(matches!(
+            decode_ack(&[CMD_NOP]),
+            Err(ProtocolError::InvalidAck(_))
+        ));
+    }
+
+    #[test]
+    fn pads_multi_chunk_usb_packets_to_64_byte_boundary() {
+        let payload = vec![0x42u8; 80];
+        let usb_pkt = encode_mcu_usb_packet(CMD_UPLOAD_CONFIG_MCU, &payload, true).unwrap();
+        assert_eq!(usb_pkt.len(), USB_CHUNK_SIZE * 2);
+
+        let pack = decode_message_pack(&usb_pkt).unwrap();
+        assert_eq!(pack.flags, FLAGS_MESSAGE_PROTOCOL);
+        let msg = decode_mcu_message(&pack.payload, true).unwrap();
+        assert_eq!(msg.command, CMD_UPLOAD_CONFIG_MCU);
+        assert_eq!(msg.payload, payload);
+    }
+
+    #[test]
+    fn rejects_truncated_and_invalid_length_packets() {
+        assert!(matches!(
+            decode_message_pack(&[0xa0, 0x01, 0x00]),
+            Err(ProtocolError::Truncated {
+                expected: 4,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            decode_message_pack(&[0xa0, 0x05, 0x00, 0xa5, 0x01, 0x02]),
+            Err(ProtocolError::Truncated {
+                expected: 9,
+                actual: 6
+            })
+        ));
+        assert!(matches!(
+            decode_mcu_message(&[0xa8, 0x00, 0x00, 0x00], true),
+            Err(ProtocolError::InvalidMessageLength(0))
+        ));
+        assert!(matches!(
+            decode_mcu_message(&[0xa8, 0x05, 0x00, 0x01], true),
+            Err(ProtocolError::Truncated {
+                expected: 8,
+                actual: 4
+            })
+        ));
+    }
+
+    #[test]
+    fn handles_checksum_wrapping_with_large_byte_sums() {
+        let payload = vec![0xffu8; 300];
+        let inner = encode_mcu_message(CMD_UPLOAD_CONFIG_MCU, &payload, true).unwrap();
+        let decoded = decode_mcu_message(&inner, true).unwrap();
+        assert_eq!(decoded.command, CMD_UPLOAD_CONFIG_MCU);
+        assert_eq!(decoded.payload, payload);
+    }
+
+    #[test]
+    fn rejects_payload_larger_than_u16() {
+        let huge = vec![0u8; (u16::MAX as usize) + 1];
+        assert!(matches!(
+            encode_message_pack(FLAGS_MESSAGE_PROTOCOL, &huge),
+            Err(ProtocolError::PayloadTooLarge(_))
+        ));
+        assert!(matches!(
+            encode_mcu_message(CMD_NOP, &huge, true),
+            Err(ProtocolError::PayloadTooLarge(_))
+        ));
     }
 }

@@ -210,3 +210,127 @@ fn flush_tls_handshake_out(usb: &GoodixUsb, bio: &mut MemBio) -> Result<(), TlsE
     usb.write_raw(&packed)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openssl::ssl::SslConnector;
+
+    fn build_server_acceptor(psk: [u8; 32]) -> SslAcceptor {
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+        builder
+            .set_min_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        builder
+            .set_max_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        builder.set_cipher_list("PSK:@SECLEVEL=0").unwrap();
+        builder.set_psk_server_callback(move |_ssl, _id, psk_out| {
+            psk_out[..psk.len()].copy_from_slice(&psk);
+            Ok(psk.len())
+        });
+        builder.build()
+    }
+
+    fn build_client_connector(psk: [u8; 32]) -> SslConnector {
+        let mut builder = SslConnector::builder(SslMethod::tls_client()).unwrap();
+        builder
+            .set_min_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        builder
+            .set_max_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        builder
+            .set_cipher_list("PSK-AES128-CBC-SHA256:@SECLEVEL=0")
+            .unwrap();
+        builder.set_psk_client_callback(move |_ssl, _hint, id_out, psk_out| {
+            let id = b"goodix";
+            id_out[..id.len()].copy_from_slice(id);
+            id_out[id.len()] = 0;
+            psk_out[..psk.len()].copy_from_slice(&psk);
+            Ok(psk.len())
+        });
+        builder.build()
+    }
+
+    fn run_loopback_handshake(
+        server_psk: [u8; 32],
+        client_psk: [u8; 32],
+    ) -> Result<(GoodixTlsSession, SslStream<MemBio>), String> {
+        let acceptor = build_server_acceptor(server_psk);
+        let connector = build_client_connector(client_psk);
+
+        let mut client_hs = connector
+            .configure()
+            .unwrap()
+            .connect("goodix", MemBio::default());
+        let mut server_hs: Option<Result<SslStream<MemBio>, HandshakeError<MemBio>>> = None;
+
+        for _ in 0..16 {
+            // Transfer client -> server
+            let c2s = match &mut client_hs {
+                Ok(s) => std::mem::take(&mut s.get_mut().outgoing),
+                Err(HandshakeError::WouldBlock(m)) => std::mem::take(&mut m.get_mut().outgoing),
+                Err(HandshakeError::Failure(m)) => return Err(m.error().to_string()),
+                Err(HandshakeError::SetupFailure(e)) => return Err(e.to_string()),
+            };
+            if !c2s.is_empty() {
+                server_hs = Some(match server_hs {
+                    None => {
+                        let mut bio = MemBio::default();
+                        bio.incoming.extend(c2s);
+                        acceptor.accept(bio)
+                    }
+                    Some(Err(HandshakeError::WouldBlock(mut m))) => {
+                        m.get_mut().incoming.extend(c2s);
+                        m.handshake()
+                    }
+                    Some(other) => other,
+                });
+            }
+
+            // Transfer server -> client
+            if let Some(shs) = &mut server_hs {
+                let s2c = match shs {
+                    Ok(s) => std::mem::take(&mut s.get_mut().outgoing),
+                    Err(HandshakeError::WouldBlock(m)) => std::mem::take(&mut m.get_mut().outgoing),
+                    Err(HandshakeError::Failure(m)) => return Err(m.error().to_string()),
+                    Err(HandshakeError::SetupFailure(e)) => return Err(e.to_string()),
+                };
+                if !s2c.is_empty()
+                    && let Err(HandshakeError::WouldBlock(mut m)) = client_hs
+                {
+                    m.get_mut().incoming.extend(s2c);
+                    client_hs = m.handshake();
+                }
+            }
+
+            if client_hs.is_ok() && matches!(server_hs, Some(Ok(_))) {
+                if let (Ok(client), Some(Ok(server))) = (client_hs, server_hs) {
+                    return Ok((GoodixTlsSession { stream: server }, client));
+                }
+                unreachable!();
+            }
+        }
+        Err("handshake did not complete".into())
+    }
+
+    #[test]
+    fn loopback_tls_psk_handshake_and_image_decrypt() {
+        let (mut session, mut client) = run_loopback_handshake(DEFAULT_PSK, DEFAULT_PSK).unwrap();
+        assert_eq!(session.cipher_info(), "TLSv1.2 / PSK-AES128-CBC-SHA256");
+
+        let sample_image: Vec<u8> = (0..14256).map(|i| (i % 251) as u8).collect();
+        client.write_all(&sample_image).unwrap();
+        let encrypted_records = std::mem::take(&mut client.get_mut().outgoing);
+
+        let decrypted = session.decrypt_record(&encrypted_records).unwrap();
+        assert_eq!(decrypted, sample_image);
+    }
+
+    #[test]
+    fn loopback_tls_psk_rejects_wrong_key() {
+        let wrong_psk = [0x11u8; 32];
+        assert!(run_loopback_handshake(DEFAULT_PSK, wrong_psk).is_err());
+    }
+}

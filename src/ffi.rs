@@ -103,3 +103,31 @@ pub unsafe extern "C" fn goodix_533c_close(handle: *mut Goodix533cHandle) {
     let handle = unsafe { Box::from_raw(handle) };
     let _ = handle.usb.sleep_mode();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_gf5288_dimensions() {
+        assert_eq!(goodix_533c_width(), 108);
+        assert_eq!(goodix_533c_height(), 88);
+    }
+
+    #[test]
+    fn capture_rejects_null_and_undersized_buffers() {
+        let mut small = [0u8; 16];
+        unsafe {
+            assert_eq!(
+                goodix_533c_capture(ptr::null_mut(), 100, small.as_mut_ptr(), SENSOR_PIXELS),
+                -1
+            );
+            assert_eq!(
+                goodix_533c_capture(ptr::null_mut(), 100, ptr::null_mut(), 0),
+                -1
+            );
+            // Closing NULL must be a safe no-op
+            goodix_533c_close(ptr::null_mut());
+        }
+    }
+}

@@ -375,4 +375,81 @@ mod tests {
         assert_eq!(px[2], 0xa04);
         assert_eq!(px[3], 0x789);
     }
+
+    #[test]
+    fn rejects_short_or_corrupted_otp() {
+        assert!(matches!(
+            CalibrationParams::from_otp(&[0u8; 16]),
+            Err(CaptureError::InvalidOtp(_))
+        ));
+
+        let mut bad_otp = [
+            0x48, 0xa6, 0x06, 0x4b, 0x50, 0xec, 0xd4, 0xf1, 0x28, 0x4d, 0x92, 0x6c, 0x02, 0x08,
+            0x26, 0x48, 0xda, 0x18, 0x9a, 0x63, 0xa0, 0x9c, 0x8e, 0x8c, 0xa0, 0xfa, 0x9c, 0x00,
+            0xe0, 0xc3, 0x84, 0xcb,
+        ];
+        bad_otp[0] ^= 0x01;
+        assert!(matches!(
+            CalibrationParams::from_otp(&bad_otp),
+            Err(CaptureError::InvalidOtp(_))
+        ));
+    }
+
+    #[test]
+    fn build_config_produces_valid_checksum() {
+        let otp: [u8; 32] = [
+            0x48, 0xa6, 0x06, 0x4b, 0x50, 0xec, 0xd4, 0xf1, 0x28, 0x4d, 0x92, 0x6c, 0x02, 0x08,
+            0x26, 0x48, 0xda, 0x18, 0x9a, 0x63, 0xa0, 0x9c, 0x8e, 0x8c, 0xa0, 0xfa, 0x9c, 0x00,
+            0xe0, 0xc3, 0x84, 0xcb,
+        ];
+        let calib = CalibrationParams::from_otp(&otp).unwrap();
+        let cfg = calib.build_config();
+        let sum = cfg
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .fold(0xa5a5u16, |acc, c| acc.wrapping_add(u16::from_le_bytes(*c)));
+        assert_eq!(sum, 0, "config 16-bit checksum must sum to 0 with 0xa5a5");
+    }
+
+    #[test]
+    fn generates_fdt_base_from_raw_readings() {
+        let mut raw = [0u8; FDT_BASE_LEN];
+        raw[0] = 0x24;
+        raw[1] = 0x01; // 0x0124 -> (0x0124 * 0x80) | 0x0092 = 0x9292
+        let base = generate_fdt_base(&raw);
+        assert_eq!(u16::from_le_bytes([base[0], base[1]]), 0x9292);
+    }
+
+    #[test]
+    fn normalizes_background_and_handles_flat_frames() {
+        let bg = [100u16, 100, 100, 100];
+        let frame = [100u16, 150, 200, 300];
+        assert_eq!(
+            normalize_with_background(&frame, &bg),
+            vec![0, 63, 127, 255]
+        );
+
+        // Identical frames must not divide by zero
+        assert_eq!(normalize_with_background(&bg, &bg), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn writes_valid_pgm_u8_and_u12_files() {
+        let dir = std::env::temp_dir();
+        let p8 = dir.join("goodix_533c_test_u8.pgm");
+        let p12 = dir.join("goodix_533c_test_u12.pgm");
+
+        write_pgm_u8(&p8, 2, 2, &[0, 85, 170, 255]).unwrap();
+        let bytes = fs::read(&p8).unwrap();
+        assert!(bytes.starts_with(b"P5\n2 2\n255\n"));
+        assert_eq!(&bytes[bytes.len() - 4..], &[0, 85, 170, 255]);
+        let _ = fs::remove_file(&p8);
+
+        write_pgm_u12(&p12, 2, 1, &[12, 4095]).unwrap();
+        let text = fs::read_to_string(&p12).unwrap();
+        assert!(text.starts_with("P2\n2 1\n4095\n"));
+        assert!(text.contains("4095"));
+        let _ = fs::remove_file(&p12);
+    }
 }
