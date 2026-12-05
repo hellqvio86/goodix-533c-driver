@@ -19,6 +19,7 @@ install -D -m 0755 %{_src_dir}/target/release/goodix-533c-driver %{buildroot}%{_
 install -D -m 0755 %{_src_dir}/target/release/libgoodix_533c.so %{buildroot}%{_libdir}/libgoodix_533c.so
 install -D -m 0644 %{_src_dir}/include/goodix_533c.h %{buildroot}%{_includedir}/goodix_533c.h
 install -D -m 0644 %{_src_dir}/udev/60-goodix-533c.rules %{buildroot}/usr/lib/udev/rules.d/60-goodix-533c.rules
+install -D -m 0644 %{_src_dir}/packaging/selinux/goodix533c_fprintd.pp %{buildroot}%{_datadir}/selinux/packages/goodix533c_fprintd.pp
 install -D -m 0644 %{_src_dir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
 install -D -m 0644 %{_src_dir}/LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
 
@@ -28,11 +29,17 @@ if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules || :
     udevadm trigger -s usb -a idVendor=27c6 || :
 fi
+if command -v semodule >/dev/null 2>&1; then
+    semodule -i %{_datadir}/selinux/packages/goodix533c_fprintd.pp || :
+fi
 
 %postun
 /sbin/ldconfig || :
 if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules || :
+fi
+if [ "$1" -eq 0 ] && command -v semodule >/dev/null 2>&1; then
+    semodule -r goodix533c_fprintd || :
 fi
 
 %files
@@ -40,10 +47,14 @@ fi
 %{_libdir}/libgoodix_533c.so
 %{_includedir}/goodix_533c.h
 /usr/lib/udev/rules.d/60-goodix-533c.rules
+%{_datadir}/selinux/packages/goodix533c_fprintd.pp
 %{_docdir}/%{name}/README.md
 %{_licensedir}/%{name}/LICENSE
 
 %changelog
+* Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.2.6-1
+- Bundle compiled goodix533c_fprintd.pp SELinux policy module in RPM (%post/%postun) and add Debian/Ubuntu libfprint container build to CI Releases
+
 * Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.2.5-1
 - Fix 500ms FDT-down re-arm race by arming once and polling silently; add goodix_533c_wait_finger_up (0x34) and AWAIT_FINGER_OFF handling in libfprint driver
 

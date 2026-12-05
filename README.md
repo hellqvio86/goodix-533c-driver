@@ -111,9 +111,10 @@ cargo run -- capture /tmp/finger.pgm --timeout 15
 ### 4. Build Packages in Containers
 
 ```bash
-make rpm               # 📦 Fedora 45 RPM -> dist/*.rpm
+make rpm               # 📦 Fedora 45 RPM (includes SELinux policy module) -> dist/*.rpm
 make deb               # 📦 Debian Bookworm DEB -> dist/*.deb
 make libfprint-fedora  # 🧩 Fedora 45 libfprint + libgoodix_533c.so -> dist/libfprint/
+make libfprint-debian  # 🧩 Debian/Ubuntu libfprint + libgoodix_533c.so (CI-built, untested on live Debian HW) -> dist/libfprint-debian/
 make packages          # 📦 Build both RPM & DEB (supports CONTAINER_TOOL=podman)
 ```
 

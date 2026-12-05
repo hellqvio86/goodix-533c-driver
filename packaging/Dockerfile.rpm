@@ -6,6 +6,8 @@ RUN dnf install -y \
         openssl-devel \
         pkgconf-pkg-config \
         rpm-build \
+        checkpolicy \
+        policycoreutils \
         rust \
         cargo \
     && dnf clean all
@@ -17,7 +19,9 @@ COPY include ./include
 COPY udev ./udev
 COPY packaging ./packaging
 
-RUN cargo build --release --locked
+RUN cargo build --release --locked \
+    && checkmodule -M -m -o packaging/selinux/goodix533c_fprintd.mod packaging/selinux/goodix533c_fprintd.te \
+    && semodule_package -o packaging/selinux/goodix533c_fprintd.pp -m packaging/selinux/goodix533c_fprintd.mod
 
 RUN VERSION="$(grep -m1 '^version =' Cargo.toml | cut -d '"' -f 2)" \
     && mkdir -p /out /root/rpmbuild/RPMS \

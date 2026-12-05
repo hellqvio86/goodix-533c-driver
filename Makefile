@@ -1,7 +1,7 @@
 CONTAINER_TOOL ?= docker
 FEDORA_VERSION ?= 45
 
-.PHONY: fmt fmt-check lint test check build release rpm deb packages libfprint-fedora install-libfprint-fedora uninstall-libfprint-fedora clean
+.PHONY: fmt fmt-check lint test check build release rpm deb packages libfprint-fedora libfprint-debian install-libfprint-fedora uninstall-libfprint-fedora clean
 
 fmt:
 	cargo fmt
@@ -47,6 +47,13 @@ libfprint-fedora:
 		--target export \
 		--output type=local,dest=dist/libfprint \
 		-f packaging/Dockerfile.libfprint-fedora .
+
+libfprint-debian:
+	mkdir -p dist/libfprint-debian
+	$(CONTAINER_TOOL) build \
+		--target export \
+		--output type=local,dest=dist/libfprint-debian \
+		-f packaging/Dockerfile.libfprint-debian .
 
 install-libfprint-fedora: libfprint-fedora
 	@if [ ! -f /var/tmp/libfprint-2.so.2.0.0.fedora-bak ] && [ -f /usr/lib64/libfprint-2.so.2.0.0 ]; then \
