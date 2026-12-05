@@ -7,16 +7,24 @@ License:        MIT
 URL:            https://github.com/hellqvio86/goodix-533c-driver
 
 Requires:       systemd-udev
+Requires:       libfprint
+
+# Keep private libfprint override from advertising system-wide Provides
+%global __provides_exclude_from ^%{_libdir}/goodix-533c/.*$
 
 %description
-Open-source Rust Linux driver, CLI tool, and C-ABI shared library
-(libgoodix_533c.so) for Goodix 27c6:533c (GF5288 / 53xc family) USB
-fingerprint sensors.
+Open-source Rust Linux driver, CLI tool, C-ABI shared library
+(libgoodix_533c.so), and libfprint driver override for Goodix
+27c6:533c (GF5288 / 53xc family) USB fingerprint sensors.
 
 %install
 install -D -m 0755 %{_src_dir}/target/release/goodix-533c-driver %{buildroot}%{_bindir}/goodix-533c-driver
 install -D -m 0755 %{_src_dir}/target/release/libgoodix_533c.so %{buildroot}%{_libdir}/libgoodix_533c.so
 install -D -m 0644 %{_src_dir}/include/goodix_533c.h %{buildroot}%{_includedir}/goodix_533c.h
+install -D -m 0755 %{_src_dir}/target/release/libfprint-2.so.2.0.0 %{buildroot}%{_libdir}/goodix-533c/libfprint-2.so.2.0.0
+ln -s libfprint-2.so.2.0.0 %{buildroot}%{_libdir}/goodix-533c/libfprint-2.so.2
+mkdir -p %{buildroot}%{_sysconfdir}/ld.so.conf.d
+printf '%s\n' "%{_libdir}/goodix-533c/" > %{buildroot}%{_sysconfdir}/ld.so.conf.d/goodix-533c-%{_arch}.conf
 install -D -m 0644 %{_src_dir}/udev/60-goodix-533c.rules %{buildroot}/usr/lib/udev/rules.d/60-goodix-533c.rules
 install -D -m 0644 %{_src_dir}/packaging/selinux/goodix533c_fprintd.pp %{buildroot}%{_datadir}/selinux/packages/goodix533c_fprintd.pp
 install -D -m 0644 %{_src_dir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
@@ -31,6 +39,9 @@ fi
 if command -v semodule >/dev/null 2>&1; then
     semodule -i %{_datadir}/selinux/packages/goodix533c_fprintd.pp || :
 fi
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl try-restart fprintd.service || :
+fi
 
 %postun
 /sbin/ldconfig || :
@@ -40,11 +51,18 @@ fi
 if [ "$1" -eq 0 ] && command -v semodule >/dev/null 2>&1; then
     semodule -r goodix533c_fprintd || :
 fi
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl try-restart fprintd.service || :
+fi
 
 %files
 %{_bindir}/goodix-533c-driver
 %{_libdir}/libgoodix_533c.so
 %{_includedir}/goodix_533c.h
+%dir %{_libdir}/goodix-533c
+%{_libdir}/goodix-533c/libfprint-2.so.2.0.0
+%{_libdir}/goodix-533c/libfprint-2.so.2
+%config(noreplace) %{_sysconfdir}/ld.so.conf.d/goodix-533c-%{_arch}.conf
 /usr/lib/udev/rules.d/60-goodix-533c.rules
 %{_datadir}/selinux/packages/goodix533c_fprintd.pp
 %{_docdir}/%{name}/README.md

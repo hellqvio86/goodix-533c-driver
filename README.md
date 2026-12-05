@@ -37,7 +37,37 @@ Only **`27c6:533c`** (`GF5288_GM168SEC_APP_13016`) is enabled by default in enum
 
 ## 🚀 Quick Install on Fedora 45 (with `fprintd` / KDE Plasma)
 
-### Option A: Build & Install Locally via Container (`make`)
+### Option A: Prebuilt RPM (Recommended / Fastest)
+
+No `git clone`, Rust toolchain, or Docker/Podman required.
+
+Download `goodix-533c-driver-*.fc45.x86_64.rpm` (and `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/hellqvio86/goodix-533c-driver/releases/latest) and install it:
+
+```bash
+sudo dnf install ./goodix-533c-driver-*.fc45.x86_64.rpm
+```
+
+The RPM installs everything needed out of the box:
+- `goodix-533c-driver` CLI and `libgoodix_533c.so`
+- Patched `libfprint-2.so.2.0.0` in `/usr/lib64/goodix-533c/` + `/etc/ld.so.conf.d/goodix-533c-x86_64.conf` (does not conflict with Fedora's `libfprint` RPM and survives `dnf upgrade`)
+- `udev` rule + `goodix533c_fprintd` SELinux policy module, and restarts `fprintd`
+
+To enroll and verify right away:
+
+```bash
+fprintd-enroll
+fprintd-verify
+```
+
+To uninstall and revert cleanly to stock Fedora `libfprint`:
+
+```bash
+sudo dnf remove goodix-533c-driver
+```
+
+> **Debian / Ubuntu (`.deb`):** Install `./goodix-533c-driver_*_amd64.deb` with `sudo apt install` for the CLI, `libgoodix_533c.so`, and udev rule, and pair with `goodix-533c-libfprint-*-debian-bookworm.amd64.tar.gz` if using `fprintd` (build-tested in CI; untested on live Debian/Ubuntu hardware).
+
+### Option B: Build & Install Locally via Container (`make`)
 
 Requires Docker (or `CONTAINER_TOOL=podman`):
 
@@ -47,32 +77,7 @@ cd goodix-533c-driver
 make install-libfprint-fedora
 ```
 
-This builds `libgoodix_533c.so` and patched `libfprint-2.so.2.0.0` inside a clean Fedora 45 container, backs up the stock Fedora library to `/var/tmp/libfprint-2.so.2.0.0.fedora-bak`, installs the udev rule, restores SELinux contexts, and restarts `fprintd`.
-
-To enroll and verify right away:
-
-```bash
-fprintd-enroll
-fprintd-verify
-```
-
-To restore the stock Fedora `libfprint` anytime:
-
-```bash
-make uninstall-libfprint-fedora
-```
-
-### Option B: Download Prebuilt Packages from GitHub Releases
-
-Grab the latest `.rpm`, `.deb`, or `goodix-533c-libfprint-*.tar.gz` (plus `SHA256SUMS.txt`) from [Releases](https://github.com/hellqvio86/goodix-533c-driver/releases/latest):
-
-```bash
-# Fedora RPM (CLI + libgoodix_533c.so + header + udev rule)
-sudo dnf install ./goodix-533c-driver-*.fc45.x86_64.rpm
-
-# Debian / Ubuntu DEB
-sudo apt install ./goodix-533c-driver_*_amd64.deb
-```
+This builds `libgoodix_533c.so` and patched `libfprint-2.so.2.0.0` inside a clean Fedora 45 container, backs up the stock Fedora library to `/var/tmp/libfprint-2.so.2.0.0.fedora-bak`, installs the udev rule, restores SELinux contexts, and restarts `fprintd`. To restore stock `libfprint`, run `make uninstall-libfprint-fedora`.
 
 ---
 
