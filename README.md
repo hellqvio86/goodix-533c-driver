@@ -1,5 +1,11 @@
 # goodix-533c-driver
 
+[![CI](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/ci.yml/badge.svg)](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/ci.yml)
+[![Security Scan](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/security.yml/badge.svg)](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/security.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](https://www.rust-lang.org/)
+[![GitHub Sponsors](https://img.shields.io/github/sponsors/hellqvio86?label=Sponsor&logo=github)](https://github.com/sponsors/hellqvio86)
+
 Open-source **Rust** Linux driver for the Goodix `27c6:533c` (`GF5288_GM168SEC_APP_13016`, 53xc family) USB fingerprint sensor found in the Dell XPS 15 9500 and related Dell laptops.
 
 ## Target Architecture
@@ -103,3 +109,15 @@ make fmt
 - `notes/` — USB descriptor, binary analysis, and wire protocol documentation
 - `todo.md` — Phased roadmap for remaining `libfprint` / `fprintd` integration
 - `blob/` — *(gitignored)* Local scratch directory for vendor `.deb` / `.so` inspection
+
+---
+
+## Support & Donate
+
+If this driver helps keep your laptop's fingerprint reader alive on Linux, consider sponsoring development on GitHub:
+
+[![Sponsor @hellqvio86](https://img.shields.io/badge/Sponsor-%40hellqvio86-ea4aaa?style=for-the-badge&logo=github-sponsors)](https://github.com/sponsors/hellqvio86)
+
+## License
+
+Licensed under the [MIT License](LICENSE).
