@@ -39,6 +39,17 @@ typedef struct
   GError        *err;
 } CaptureResult;
 
+static void
+join_capture_thread (FpiDeviceGoodix533c *self)
+{
+  if (self->capture_thread)
+    {
+      g_atomic_int_set (&self->stop_requested, 1);
+      g_thread_join (self->capture_thread);
+      self->capture_thread = NULL;
+    }
+}
+
 static gboolean
 deliver_capture_idle (gpointer user_data)
 {
@@ -92,6 +103,7 @@ capture_thread_func (gpointer user_data)
         {
           FpImage *img = fp_image_new ((gint) width, (gint) height);
           memcpy (img->data, buf, frame_len);
+          img->ppmm = 19.685; /* 500 DPI */
           img->flags = FPI_IMAGE_PARTIAL;
           res->img = img;
           g_idle_add (deliver_capture_idle, res);
@@ -140,12 +152,7 @@ dev_close (FpImageDevice *dev)
 {
   FpiDeviceGoodix533c *self = FPI_DEVICE_GOODIX533C (dev);
 
-  g_atomic_int_set (&self->stop_requested, 1);
-  if (self->capture_thread)
-    {
-      g_thread_join (self->capture_thread);
-      self->capture_thread = NULL;
-    }
+  join_capture_thread (self);
 
   if (self->handle)
     {
@@ -161,11 +168,28 @@ dev_activate (FpImageDevice *dev)
 {
   FpiDeviceGoodix533c *self = FPI_DEVICE_GOODIX533C (dev);
 
+  join_capture_thread (self);
   g_atomic_int_set (&self->stop_requested, 0);
-  self->capture_thread = g_thread_new ("goodix533c-cap",
-                                       capture_thread_func,
-                                       g_object_ref (dev));
   fpi_image_device_activate_complete (dev, NULL);
+}
+
+static void
+dev_change_state (FpImageDevice *dev, FpiImageDeviceState state)
+{
+  FpiDeviceGoodix533c *self = FPI_DEVICE_GOODIX533C (dev);
+
+  if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON)
+    {
+      join_capture_thread (self);
+      g_atomic_int_set (&self->stop_requested, 0);
+      self->capture_thread = g_thread_new ("goodix533c-cap",
+                                           capture_thread_func,
+                                           g_object_ref (dev));
+    }
+  else if (state == FPI_IMAGE_DEVICE_STATE_INACTIVE)
+    {
+      join_capture_thread (self);
+    }
 }
 
 static void
@@ -173,13 +197,7 @@ dev_deactivate (FpImageDevice *dev)
 {
   FpiDeviceGoodix533c *self = FPI_DEVICE_GOODIX533C (dev);
 
-  g_atomic_int_set (&self->stop_requested, 1);
-  if (self->capture_thread)
-    {
-      g_thread_join (self->capture_thread);
-      self->capture_thread = NULL;
-    }
-
+  join_capture_thread (self);
   fpi_image_device_deactivate_complete (dev, NULL);
 }
 
@@ -202,13 +220,14 @@ fpi_device_goodix533c_class_init (FpiDeviceGoodix533cClass *klass)
   dev_class->type = FP_DEVICE_TYPE_USB;
   dev_class->id_table = id_table;
   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
-  dev_class->nr_enroll_stages = 8;
+  dev_class->nr_enroll_stages = 5;
 
   img_class->img_open = dev_open;
   img_class->img_close = dev_close;
   img_class->activate = dev_activate;
   img_class->deactivate = dev_deactivate;
+  img_class->change_state = dev_change_state;
   img_class->img_width = 108;
   img_class->img_height = 88;
-  img_class->bz3_threshold = 20;
+  img_class->bz3_threshold = 15;
 }

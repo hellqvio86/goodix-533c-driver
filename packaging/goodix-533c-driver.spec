@@ -44,6 +44,9 @@ fi
 %{_licensedir}/%{name}/LICENSE
 
 %changelog
+* Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.2.2-1
+- Implement libfprint dev_change_state (AWAIT_FINGER_ON/INACTIVE), 500 DPI ppmm, and multi-stage enrollment; verified KDE Plasma fingerprint enrollment
+
 * Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.2.1-1
 - Fix FDT request framing (0x01 byte) and 28-byte FDT reply offset; verified live finger capture on 27c6:533c
 
