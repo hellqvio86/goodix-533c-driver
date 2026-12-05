@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/ci.yml/badge.svg)](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/ci.yml)
 [![Security Scan](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/security.yml/badge.svg)](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/security.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/hellqvio86/goodix-533c-driver)](https://github.com/hellqvio86/goodix-533c-driver/releases/latest)
+[![GitHub Downloads](https://img.shields.io/github/downloads/hellqvio86/goodix-533c-driver/total)](https://github.com/hellqvio86/goodix-533c-driver/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](https://www.rust-lang.org/)
 

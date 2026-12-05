@@ -83,3 +83,41 @@ jobs:
         with:
           name: goodix-533c-driver-deb
           path: dist/*.deb
+
+  release:
+    name: Publish GitHub Release (RPM & DEB)
+    needs: [package-rpm, package-deb]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Download RPM artifact
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: goodix-533c-driver-rpm
+          path: release-assets
+
+      - name: Download DEB artifact
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: goodix-533c-driver-deb
+          path: release-assets
+
+      - name: Publish release if tag does not exist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="$(grep -m1 '^version =' Cargo.toml | cut -d '"' -f 2)"
+          TAG="v${VERSION}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping."
+            exit 0
+          fi
+          (cd release-assets && sha256sum *.rpm *.deb > SHA256SUMS.txt)
+          gh release create "${TAG}" release-assets/* \
+            --title "goodix-533c-driver ${TAG}" \
+            --generate-notes
