@@ -8,9 +8,9 @@ use std::time::Duration;
 use openssl::ssl::{HandshakeError, SslAcceptor, SslMethod, SslStream, SslVersion};
 
 use crate::protocol::{
-    self, CMD_REQUEST_TLS_CONNECTION, FLAGS_TLS_HANDSHAKE, ProtocolError, USB_CHUNK_SIZE,
+    self, ProtocolError, CMD_REQUEST_TLS_CONNECTION, FLAGS_TLS_HANDSHAKE, USB_CHUNK_SIZE,
 };
-use crate::usb::{GoodixUsb, UsbError};
+use crate::usb::UsbError;
 
 /// Default all-zero 32-byte PSK provisioned on Goodix 53xc devices.
 pub const DEFAULT_PSK: [u8; 32] = [0u8; 32];
@@ -26,6 +26,7 @@ pub enum TlsError {
     Usb(UsbError),
     OpenSsl(openssl::error::ErrorStack),
     Handshake(String),
+    PskMismatch { actual_sha256: Vec<u8> },
     Io(io::Error),
 }
 
@@ -35,6 +36,14 @@ impl fmt::Display for TlsError {
             Self::Usb(err) => write!(f, "USB error during TLS: {err}"),
             Self::OpenSsl(err) => write!(f, "OpenSSL error: {err}"),
             Self::Handshake(msg) => write!(f, "TLS-PSK handshake failed: {msg}"),
+            Self::PskMismatch { actual_sha256 } => {
+                let hex: String = actual_sha256.iter().map(|b| format!("{b:02x}")).collect();
+                write!(
+                    f,
+                    "device PSK SHA-256 ({hex}) does not match the factory all-zero PSK; \
+                     non-default PSK provisioning is not enabled for safety"
+                )
+            }
             Self::Io(err) => write!(f, "TLS I/O error: {err}"),
         }
     }
@@ -72,9 +81,13 @@ impl Read for MemBio {
         if self.incoming.is_empty() {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "no TLS data yet"));
         }
-        let n = buf.len().min(self.incoming.len());
-        for slot in buf.iter_mut().take(n) {
-            *slot = self.incoming.pop_front().unwrap();
+        let mut n = 0;
+        for slot in buf.iter_mut() {
+            let Some(byte) = self.incoming.pop_front() else {
+                break;
+            };
+            *slot = byte;
+            n += 1;
         }
         Ok(n)
     }
@@ -95,9 +108,28 @@ pub struct GoodixTlsSession {
     stream: SslStream<MemBio>,
 }
 
+/// Verify that the sensor's stored PSK SHA-256 matches `DEFAULT_PSK_SHA256`.
+pub fn verify_default_psk<T: crate::usb::GoodixTransport>(usb: &T) -> Result<(), TlsError> {
+    let raw = usb.preset_psk_read(0xbb02_0001, Some(32), Some(0))?;
+    // Response layout: [status(1), flags(4), len(4), sha256(32)] = 41 bytes
+    if raw.len() < 41 || raw[0] != 0x00 {
+        return Err(TlsError::PskMismatch { actual_sha256: raw });
+    }
+    let hash = &raw[9..41];
+    if hash != DEFAULT_PSK_SHA256 {
+        return Err(TlsError::PskMismatch {
+            actual_sha256: hash.to_vec(),
+        });
+    }
+    Ok(())
+}
+
 impl GoodixTlsSession {
     /// Perform the Goodix TLS-PSK handshake over `usb` (MCU is TLS client, host is TLS server).
-    pub fn connect(usb: &GoodixUsb, psk: [u8; 32]) -> Result<Self, TlsError> {
+    pub fn connect<T: crate::usb::GoodixTransport>(
+        usb: &T,
+        psk: [u8; 32],
+    ) -> Result<Self, TlsError> {
         let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
         builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
         builder.set_max_proto_version(Some(SslVersion::TLS1_2))?;
@@ -196,7 +228,10 @@ impl GoodixTlsSession {
     }
 }
 
-fn flush_tls_handshake_out(usb: &GoodixUsb, bio: &mut MemBio) -> Result<(), TlsError> {
+fn flush_tls_handshake_out<T: crate::usb::GoodixTransport>(
+    usb: &T,
+    bio: &mut MemBio,
+) -> Result<(), TlsError> {
     if bio.outgoing.is_empty() {
         return Ok(());
     }
@@ -297,11 +332,11 @@ mod tests {
                     Err(HandshakeError::Failure(m)) => return Err(m.error().to_string()),
                     Err(HandshakeError::SetupFailure(e)) => return Err(e.to_string()),
                 };
-                if !s2c.is_empty()
-                    && let Err(HandshakeError::WouldBlock(mut m)) = client_hs
-                {
-                    m.get_mut().incoming.extend(s2c);
-                    client_hs = m.handshake();
+                if !s2c.is_empty() {
+                    if let Err(HandshakeError::WouldBlock(mut m)) = client_hs {
+                        m.get_mut().incoming.extend(s2c);
+                        client_hs = m.handshake();
+                    }
                 }
             }
 

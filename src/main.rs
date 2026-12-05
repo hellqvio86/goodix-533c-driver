@@ -3,15 +3,49 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use goodix_533c::capture::{
-    CalibrationParams, SENSOR_HEIGHT, SENSOR_WIDTH, calibrate, normalize_with_background,
-    wait_and_capture_finger, write_pgm_u8, write_pgm_u12,
+    calibrate, normalize_with_background, wait_and_capture_finger, write_pgm_u12, write_pgm_u8,
+    CalibrationParams, SENSOR_HEIGHT, SENSOR_WIDTH,
 };
 use goodix_533c::find_devices;
-use goodix_533c::tls::{DEFAULT_PSK, GoodixTlsSession};
+use goodix_533c::tls::{verify_default_psk, GoodixTlsSession, DEFAULT_PSK};
 use goodix_533c::usb::GoodixUsb;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_bus_addr(spec: &str) -> Result<(u8, u8), String> {
+    let (bus_s, addr_s) = spec
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --device '{spec}', expected BUS:ADDR (e.g. 1:3)"))?;
+    let bus = bus_s
+        .parse::<u8>()
+        .map_err(|_| format!("invalid bus number '{bus_s}'"))?;
+    let addr = addr_s
+        .parse::<u8>()
+        .map_err(|_| format!("invalid device address '{addr_s}'"))?;
+    Ok((bus, addr))
+}
+
+fn open_device(device_spec: Option<&str>) -> GoodixUsb {
+    let res = match device_spec {
+        Some(spec) => match parse_bus_addr(spec) {
+            Ok((bus, addr)) => GoodixUsb::open_bus_addr(bus, addr),
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+        },
+        None => GoodixUsb::open_first(),
+    };
+    match res {
+        Ok(dev) => dev,
+        Err(err) => {
+            eprintln!("Failed to open Goodix sensor: {err}");
+            eprintln!("Hint: install udev/60-goodix-533c.rules or run with sudo.");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn cmd_probe() {
@@ -40,15 +74,8 @@ fn cmd_probe() {
     }
 }
 
-fn cmd_info() {
-    let dev = match GoodixUsb::open_first() {
-        Ok(dev) => dev,
-        Err(err) => {
-            eprintln!("Failed to open Goodix sensor: {err}");
-            eprintln!("Hint: install udev/60-goodix-533c.rules or run with sudo.");
-            std::process::exit(1);
-        }
-    };
+fn cmd_info(device_spec: Option<&str>) {
+    let dev = open_device(device_spec);
 
     if let Err(err) = dev.nop() {
         eprintln!("NOP failed: {err}");
@@ -63,6 +90,11 @@ fn cmd_info() {
     match dev.preset_psk_read(0xbb02_0001, Some(32), Some(0)) {
         Ok(psk) => println!("PSK read (0xbb020001): {} ({} bytes)", hex(&psk), psk.len()),
         Err(err) => eprintln!("PSK read (0xbb020001): error ({err})"),
+    }
+
+    match verify_default_psk(&dev) {
+        Ok(()) => println!("PSK check        : matches factory all-zero PSK"),
+        Err(err) => eprintln!("PSK check        : {err}"),
     }
 
     match dev.reset_sensor(20) {
@@ -81,16 +113,14 @@ fn cmd_info() {
     }
 }
 
-fn cmd_tls_test() {
-    let dev = match GoodixUsb::open_first() {
-        Ok(dev) => dev,
-        Err(err) => {
-            eprintln!("Failed to open Goodix sensor: {err}");
-            std::process::exit(1);
-        }
-    };
+fn cmd_tls_test(device_spec: Option<&str>) {
+    let dev = open_device(device_spec);
 
     let _ = dev.nop();
+    if let Err(err) = verify_default_psk(&dev) {
+        eprintln!("PSK check failed: {err}");
+        std::process::exit(1);
+    }
     if let Err(err) = dev.reset_sensor(20) {
         eprintln!("Sensor reset failed: {err}");
         std::process::exit(1);
@@ -107,16 +137,20 @@ fn cmd_tls_test() {
     }
 }
 
-fn cmd_capture(wait_finger: bool, out_path: PathBuf) {
-    let dev = match GoodixUsb::open_first() {
-        Ok(dev) => dev,
-        Err(err) => {
-            eprintln!("Failed to open Goodix sensor: {err}");
-            std::process::exit(1);
-        }
-    };
+fn cmd_capture(
+    device_spec: Option<&str>,
+    wait_finger: bool,
+    raw_12bit: bool,
+    timeout_secs: u64,
+    out_path: PathBuf,
+) {
+    let dev = open_device(device_spec);
 
     let _ = dev.nop();
+    if let Err(err) = verify_default_psk(&dev) {
+        eprintln!("PSK check failed: {err}");
+        std::process::exit(1);
+    }
     if let Err(err) = dev.reset_sensor(20) {
         eprintln!("Sensor reset failed: {err}");
         std::process::exit(1);
@@ -171,59 +205,114 @@ fn cmd_capture(wait_finger: bool, out_path: PathBuf) {
         return;
     }
 
-    println!("Place finger on sensor (timeout 15s)...");
-    let finger = match wait_and_capture_finger(&dev, &mut tls, &calib, Duration::from_secs(15)) {
-        Ok(f) => f,
-        Err(err) => {
-            eprintln!("Finger capture failed: {err}");
+    println!("Place finger on sensor (timeout {timeout_secs}s)...");
+    let finger =
+        match wait_and_capture_finger(&dev, &mut tls, &calib, Duration::from_secs(timeout_secs)) {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!("Finger capture failed: {err}");
+                std::process::exit(1);
+            }
+        };
+    if raw_12bit {
+        if let Err(err) = write_pgm_u12(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &finger) {
+            eprintln!("Failed to write {}: {err}", out_path.display());
             std::process::exit(1);
         }
-    };
-    let normalized = normalize_with_background(&finger, &bg);
-    if let Err(err) = write_pgm_u8(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &normalized) {
-        eprintln!("Failed to write {}: {err}", out_path.display());
-        std::process::exit(1);
+    } else {
+        let normalized = normalize_with_background(&finger, &bg);
+        if let Err(err) = write_pgm_u8(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &normalized) {
+            eprintln!("Failed to write {}: {err}", out_path.display());
+            std::process::exit(1);
+        }
     }
     println!(
-        "Captured fingerprint ({}x{}) -> {}",
+        "Captured fingerprint ({}x{}, {}) -> {}",
         SENSOR_WIDTH,
         SENSOR_HEIGHT,
+        if raw_12bit {
+            "raw 12-bit"
+        } else {
+            "normalized 8-bit"
+        },
         out_path.display()
     );
     let _ = dev.sleep_mode();
 }
 
+fn print_usage() {
+    println!("Usage: goodix-533c-driver [--device BUS:ADDR] <command> [options]");
+    println!("Commands:");
+    println!("  probe                  List connected Goodix 53xc USB devices (default)");
+    println!("  info                   Query firmware, PSK status, chip ID, and OTP");
+    println!("  tls-test               Verify PSK and run live TLS 1.2 PSK handshake");
+    println!("  capture-cal [OUT.pgm]  Capture background calibration frame (no finger)");
+    println!("  capture [OUT.pgm]      Wait for finger and capture fingerprint PGM");
+    println!("Options:");
+    println!("  --device BUS:ADDR      Select a specific USB device (e.g. 1:3)");
+    println!("  --timeout SECS         Finger wait timeout in seconds (default: 15)");
+    println!("  --raw                  Write raw 12-bit PGM instead of normalized 8-bit");
+}
+
 fn main() {
-    let mut args = env::args().skip(1);
-    match args.next().as_deref() {
+    let mut args = env::args().skip(1).peekable();
+    let mut device_spec: Option<String> = None;
+    let mut timeout_secs: u64 = 15;
+    let mut raw_12bit = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" | "help" => {
+                print_usage();
+                return;
+            }
+            "--device" => match args.next() {
+                Some(val) => device_spec = Some(val),
+                None => {
+                    eprintln!("--device requires a BUS:ADDR argument");
+                    std::process::exit(2);
+                }
+            },
+            "--timeout" => match args.next().and_then(|v| v.parse::<u64>().ok()) {
+                Some(secs) => timeout_secs = secs,
+                None => {
+                    eprintln!("--timeout requires a positive integer number of seconds");
+                    std::process::exit(2);
+                }
+            },
+            "--raw" => raw_12bit = true,
+            other if other.starts_with('-') => {
+                eprintln!("Unknown option: {other}");
+                print_usage();
+                std::process::exit(2);
+            }
+            _ => positional.push(arg),
+        }
+    }
+
+    let cmd = positional.first().map(String::as_str);
+    match cmd {
         None | Some("probe") => cmd_probe(),
-        Some("info") => cmd_info(),
-        Some("tls-test") => cmd_tls_test(),
+        Some("info") => cmd_info(device_spec.as_deref()),
+        Some("tls-test") => cmd_tls_test(device_spec.as_deref()),
         Some("capture-cal") => {
-            let out = args
-                .next()
+            let out = positional
+                .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("clear.pgm"));
-            cmd_capture(false, out);
+            cmd_capture(device_spec.as_deref(), false, true, timeout_secs, out);
         }
         Some("capture") => {
-            let out = args
-                .next()
+            let out = positional
+                .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("fingerprint.pgm"));
-            cmd_capture(true, out);
-        }
-        Some("-h" | "--help" | "help") => {
-            println!("Usage: goodix-533c-driver [probe|info|tls-test|capture-cal|capture]");
-            println!("  probe                  List connected Goodix 53xc USB devices (default)");
-            println!("  info                   Query firmware, PSK status, chip ID, and OTP");
-            println!("  tls-test               Run live in-process TLS-PSK handshake");
-            println!("  capture-cal [OUT.pgm]  Capture background calibration frame (no finger)");
-            println!("  capture [OUT.pgm]      Wait for finger and capture fingerprint PGM");
+            cmd_capture(device_spec.as_deref(), true, raw_12bit, timeout_secs, out);
         }
         Some(other) => {
             eprintln!("Unknown subcommand: {other}");
-            eprintln!("Usage: goodix-533c-driver [probe|info|tls-test|capture-cal|capture]");
+            print_usage();
             std::process::exit(2);
         }
     }

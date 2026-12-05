@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::tls::{GoodixTlsSession, TlsError};
-use crate::usb::{GoodixUsb, UsbError};
+use crate::usb::{GoodixTransport, UsbError};
 
 pub const SENSOR_WIDTH: usize = 108;
 pub const SENSOR_HEIGHT: usize = 88;
@@ -235,8 +235,8 @@ pub fn decode_12bit_image(data: &[u8]) -> Vec<u16> {
 }
 
 /// Capture one encrypted image frame over an active TLS-PSK session.
-pub fn capture_raw_frame(
-    usb: &GoodixUsb,
+pub fn capture_raw_frame<T: GoodixTransport>(
+    usb: &T,
     tls: &mut GoodixTlsSession,
     tx_enable: bool,
     is_finger: bool,
@@ -260,9 +260,9 @@ pub fn capture_raw_frame(
     Ok(decode_12bit_image(&decrypted[..PACKED_IMAGE_BYTES]))
 }
 
-/// Upload config, calibrate FDT base + background image, and return `(calib, background_frame)`.
-pub fn calibrate(
-    usb: &GoodixUsb,
+/// Upload config, calibrate FDT base + background image, and return background frame.
+pub fn calibrate<T: GoodixTransport>(
+    usb: &T,
     tls: &mut GoodixTlsSession,
     calib: &mut CalibrationParams,
 ) -> Result<Vec<u16>, CaptureError> {
@@ -288,8 +288,8 @@ pub fn calibrate(
 }
 
 /// Wait for finger down via FDT and capture a live fingerprint frame.
-pub fn wait_and_capture_finger(
-    usb: &GoodixUsb,
+pub fn wait_and_capture_finger<T: GoodixTransport>(
+    usb: &T,
     tls: &mut GoodixTlsSession,
     calib: &CalibrationParams,
     timeout: Duration,

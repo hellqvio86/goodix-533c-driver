@@ -8,11 +8,11 @@ use nusb::transfer::{Buffer, Bulk, In, Out, TransferError};
 use nusb::{Device, Endpoint, Interface, MaybeFuture};
 
 use crate::protocol::{
-    self, Ack, CMD_ACK, CMD_FIRMWARE_VERSION, CMD_MCU_GET_IMAGE, CMD_MCU_SWITCH_TO_FDT_DOWN,
-    CMD_MCU_SWITCH_TO_FDT_MODE, CMD_MCU_SWITCH_TO_FDT_UP, CMD_MCU_SWITCH_TO_SLEEP_MODE, CMD_NOP,
-    CMD_PRESET_PSK_READ_R, CMD_QUERY_MCU_STATE, CMD_READ_OTP, CMD_READ_SENSOR_REGISTER, CMD_RESET,
-    CMD_UPLOAD_CONFIG_MCU, FLAGS_MESSAGE_PROTOCOL, FLAGS_TLS_DATA, McuMessage, ProtocolError,
-    USB_CHUNK_SIZE,
+    self, Ack, McuMessage, ProtocolError, CMD_ACK, CMD_FIRMWARE_VERSION, CMD_MCU_GET_IMAGE,
+    CMD_MCU_SWITCH_TO_FDT_DOWN, CMD_MCU_SWITCH_TO_FDT_MODE, CMD_MCU_SWITCH_TO_FDT_UP,
+    CMD_MCU_SWITCH_TO_SLEEP_MODE, CMD_NOP, CMD_PRESET_PSK_READ_R, CMD_QUERY_MCU_STATE,
+    CMD_READ_OTP, CMD_READ_SENSOR_REGISTER, CMD_RESET, CMD_UPLOAD_CONFIG_MCU,
+    FLAGS_MESSAGE_PROTOCOL, FLAGS_TLS_DATA, USB_CHUNK_SIZE,
 };
 use crate::{GOODIX_VID, SUPPORTED_PIDS};
 
@@ -66,6 +66,23 @@ impl From<ProtocolError> for UsbError {
     }
 }
 
+/// Transport abstraction over Goodix USB bulk I/O (enables hardware-free mock testing in CI).
+pub trait GoodixTransport {
+    fn write_raw(&self, data: &[u8]) -> Result<(), UsbError>;
+    fn read_pack_timeout(&self, timeout: Duration) -> Result<protocol::MessagePack, UsbError>;
+    fn read_mcu_message(&self, use_checksum: bool) -> Result<McuMessage, UsbError>;
+    fn preset_psk_read(
+        &self,
+        flags: u32,
+        length: Option<u32>,
+        offset: Option<u32>,
+    ) -> Result<Vec<u8>, UsbError>;
+    fn upload_config_mcu(&self, config: &[u8]) -> Result<bool, UsbError>;
+    fn fdt_manual(&self, payload: &[u8]) -> Result<Vec<u8>, UsbError>;
+    fn fdt_down(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError>;
+    fn mcu_get_image_tls_payload(&self, request: &[u8]) -> Result<Vec<u8>, UsbError>;
+}
+
 pub struct GoodixUsb {
     _device: Device,
     _interface: Interface,
@@ -80,7 +97,24 @@ impl GoodixUsb {
             .wait()?
             .find(|d| d.vendor_id() == GOODIX_VID && SUPPORTED_PIDS.contains(&d.product_id()))
             .ok_or(UsbError::NotFound)?;
+        Self::open_device_info(info)
+    }
 
+    /// Open a specific Goodix 53xc sensor by USB bus number and device address.
+    pub fn open_bus_addr(bus: u8, addr: u8) -> Result<Self, UsbError> {
+        let info = nusb::list_devices()
+            .wait()?
+            .find(|d| {
+                d.vendor_id() == GOODIX_VID
+                    && SUPPORTED_PIDS.contains(&d.product_id())
+                    && d.busnum() == bus
+                    && d.device_address() == addr
+            })
+            .ok_or(UsbError::NotFound)?;
+        Self::open_device_info(info)
+    }
+
+    fn open_device_info(info: nusb::DeviceInfo) -> Result<Self, UsbError> {
         let device = info.open().wait()?;
         let interface = device.claim_interface(INTERFACE_NUMBER).wait()?;
         let ep_out = interface.endpoint::<Bulk, Out>(EP_OUT)?;
@@ -373,5 +407,44 @@ impl GoodixUsb {
             .into());
         }
         Ok(pack.payload)
+    }
+}
+
+impl GoodixTransport for GoodixUsb {
+    fn write_raw(&self, data: &[u8]) -> Result<(), UsbError> {
+        GoodixUsb::write_raw(self, data)
+    }
+
+    fn read_pack_timeout(&self, timeout: Duration) -> Result<protocol::MessagePack, UsbError> {
+        GoodixUsb::read_pack_timeout(self, timeout)
+    }
+
+    fn read_mcu_message(&self, use_checksum: bool) -> Result<McuMessage, UsbError> {
+        GoodixUsb::read_mcu_message(self, use_checksum)
+    }
+
+    fn preset_psk_read(
+        &self,
+        flags: u32,
+        length: Option<u32>,
+        offset: Option<u32>,
+    ) -> Result<Vec<u8>, UsbError> {
+        GoodixUsb::preset_psk_read(self, flags, length, offset)
+    }
+
+    fn upload_config_mcu(&self, config: &[u8]) -> Result<bool, UsbError> {
+        GoodixUsb::upload_config_mcu(self, config)
+    }
+
+    fn fdt_manual(&self, payload: &[u8]) -> Result<Vec<u8>, UsbError> {
+        GoodixUsb::fdt_manual(self, payload)
+    }
+
+    fn fdt_down(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError> {
+        GoodixUsb::fdt_down(self, payload, timeout)
+    }
+
+    fn mcu_get_image_tls_payload(&self, request: &[u8]) -> Result<Vec<u8>, UsbError> {
+        GoodixUsb::mcu_get_image_tls_payload(self, request)
     }
 }
