@@ -44,6 +44,9 @@ fi
 %{_licensedir}/%{name}/LICENSE
 
 %changelog
+* Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.2.1-1
+- Fix FDT request framing (0x01 byte) and 28-byte FDT reply offset; verified live finger capture on 27c6:533c
+
 * Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.2.0-1
 - Switch to Rust 2021 edition (MSRV 1.88), harden FFI with status codes/last_error, add PSK verification, multi-device selection, and mock transport tests
 

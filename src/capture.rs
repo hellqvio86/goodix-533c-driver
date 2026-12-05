@@ -271,13 +271,15 @@ pub fn calibrate<T: GoodixTransport>(
         return Err(CaptureError::ConfigUploadFailed);
     }
 
-    // Manual FDT reading (TX enabled)
-    let mut fdt_req = [0u8; 1 + FDT_BASE_LEN];
+    // Manual FDT reading (TX enabled): [op_code (0x0d), 0x01, fdt_base (24 bytes)]
+    // Reply is 28 bytes: [irq_status (2B), touch_flag (2B), fdt_data (24B)].
+    let mut fdt_req = [0u8; 2 + FDT_BASE_LEN];
     fdt_req[0] = 0x0d;
-    fdt_req[1..].copy_from_slice(&calib.fdt_base_manual);
-    let fdt_data = usb.fdt_manual(&fdt_req)?;
-    if fdt_data.len() >= FDT_BASE_LEN {
-        let base = generate_fdt_base(&fdt_data[..FDT_BASE_LEN]);
+    fdt_req[1] = 0x01;
+    fdt_req[2..].copy_from_slice(&calib.fdt_base_manual);
+    let fdt_reply = usb.fdt_manual(&fdt_req)?;
+    if fdt_reply.len() >= 4 + FDT_BASE_LEN {
+        let base = generate_fdt_base(&fdt_reply[4..4 + FDT_BASE_LEN]);
         calib.fdt_base_down = base;
         calib.fdt_base_manual = base;
     }
@@ -294,9 +296,10 @@ pub fn wait_and_capture_finger<T: GoodixTransport>(
     calib: &CalibrationParams,
     timeout: Duration,
 ) -> Result<Vec<u16>, CaptureError> {
-    let mut fdt_req = [0u8; 1 + FDT_BASE_LEN];
+    let mut fdt_req = [0u8; 2 + FDT_BASE_LEN];
     fdt_req[0] = 0x0c;
-    fdt_req[1..].copy_from_slice(&calib.fdt_base_down);
+    fdt_req[1] = 0x01;
+    fdt_req[2..].copy_from_slice(&calib.fdt_base_down);
     let _ = usb.fdt_down(&fdt_req, timeout)?;
     capture_raw_frame(usb, tls, true, true, calib.dac_h)
 }

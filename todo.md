@@ -104,7 +104,7 @@ vendor binary.
 
 Goal: reliable, repeatable finger images on real `27c6:533c` hardware.
 
-- [ ] **C.1 Live finger capture verification**
+- [x] **C.1 Live finger capture verification**
   - Complete and mark Phase 4.3: physical touch test, confirm ridge clarity
     on multiple fingers / pressure levels / dryness.
   - Record success criteria (visual quality, consistent dimensions, no USB hang).
