@@ -205,7 +205,7 @@ Goal: usable with `fprintd` / PAM without proprietary Dell blob.
   - Verify installed udev rule + `ldconfig` behaviour on both RPM and DEB.
   - Confirm library soname / path consistency (`lib64` vs multiarch).
   - Version bump policy when ABI of the cdylib changes.
-- [ ] **H.3 CLI ergonomics**
+- [x] **H.3 CLI ergonomics**
   - Consistent error messages and exit codes.
   - Optional `--verbose` / log level for protocol debugging.
   - `capture` path already exists; ensure it matches documented behaviour

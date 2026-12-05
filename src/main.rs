@@ -27,7 +27,20 @@ fn parse_bus_addr(spec: &str) -> Result<(u8, u8), String> {
     Ok((bus, addr))
 }
 
-fn open_device(device_spec: Option<&str>) -> GoodixUsb {
+fn vlog(verbose: bool, msg: impl std::fmt::Display) {
+    if verbose {
+        eprintln!("[verbose] {msg}");
+    }
+}
+
+fn open_device(device_spec: Option<&str>, verbose: bool) -> GoodixUsb {
+    vlog(
+        verbose,
+        match device_spec {
+            Some(spec) => format!("Opening Goodix 53xc USB device at {spec}"),
+            None => "Opening first connected Goodix 53xc USB device".to_string(),
+        },
+    );
     let res = match device_spec {
         Some(spec) => match parse_bus_addr(spec) {
             Ok((bus, addr)) => GoodixUsb::open_bus_addr(bus, addr),
@@ -74,9 +87,10 @@ fn cmd_probe() {
     }
 }
 
-fn cmd_info(device_spec: Option<&str>) {
-    let dev = open_device(device_spec);
+fn cmd_info(device_spec: Option<&str>, verbose: bool) {
+    let dev = open_device(device_spec, verbose);
 
+    vlog(verbose, "Sending NOP (0x00)");
     if let Err(err) = dev.nop() {
         eprintln!("NOP failed: {err}");
         std::process::exit(1);
@@ -113,19 +127,22 @@ fn cmd_info(device_spec: Option<&str>) {
     }
 }
 
-fn cmd_tls_test(device_spec: Option<&str>) {
-    let dev = open_device(device_spec);
+fn cmd_tls_test(device_spec: Option<&str>, verbose: bool) {
+    let dev = open_device(device_spec, verbose);
 
+    vlog(verbose, "Sending NOP + verifying default all-zero PSK hash");
     let _ = dev.nop();
     if let Err(err) = verify_default_psk(&dev) {
         eprintln!("PSK check failed: {err}");
         std::process::exit(1);
     }
+    vlog(verbose, "Resetting sensor (20ms)");
     if let Err(err) = dev.reset_sensor(20) {
         eprintln!("Sensor reset failed: {err}");
         std::process::exit(1);
     }
 
+    vlog(verbose, "Starting in-process TLS 1.2 PSK server handshake");
     match GoodixTlsSession::connect(&dev, DEFAULT_PSK) {
         Ok(session) => {
             println!("TLS-PSK handshake SUCCEEDED: {}", session.cipher_info());
@@ -143,14 +160,17 @@ fn cmd_capture(
     raw_12bit: bool,
     timeout_secs: u64,
     out_path: PathBuf,
+    verbose: bool,
 ) {
-    let dev = open_device(device_spec);
+    let dev = open_device(device_spec, verbose);
 
+    vlog(verbose, "Sending NOP + verifying default all-zero PSK hash");
     let _ = dev.nop();
     if let Err(err) = verify_default_psk(&dev) {
         eprintln!("PSK check failed: {err}");
         std::process::exit(1);
     }
+    vlog(verbose, "Resetting sensor (20ms)");
     if let Err(err) = dev.reset_sensor(20) {
         eprintln!("Sensor reset failed: {err}");
         std::process::exit(1);
@@ -170,6 +190,13 @@ fn cmd_capture(
             std::process::exit(1);
         }
     };
+    vlog(
+        verbose,
+        format!(
+            "OTP parsed: tcode={:#x}, dac_h={:#x} ({}), dac_l={:#x} ({}), delta_down={:#x}",
+            calib.tcode, calib.dac_h, calib.dac_h, calib.dac_l, calib.dac_l, calib.delta_down
+        ),
+    );
 
     let mut tls = match GoodixTlsSession::connect(&dev, DEFAULT_PSK) {
         Ok(session) => session,
@@ -178,6 +205,7 @@ fn cmd_capture(
             std::process::exit(1);
         }
     };
+    vlog(verbose, format!("TLS established: {}", tls.cipher_info()));
 
     let bg = match calibrate(&dev, &mut tls, &mut calib) {
         Ok(bg) => bg,
@@ -186,6 +214,15 @@ fn cmd_capture(
             std::process::exit(1);
         }
     };
+    vlog(
+        verbose,
+        format!(
+            "Background calibrated: {} pixels (min={}, max={})",
+            bg.len(),
+            bg.iter().copied().min().unwrap_or(0),
+            bg.iter().copied().max().unwrap_or(0)
+        ),
+    );
 
     if !wait_finger {
         if let Err(err) = write_pgm_u12(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &bg) {
@@ -252,6 +289,7 @@ fn print_usage() {
     println!("  --device BUS:ADDR      Select a specific USB device (e.g. 1:3)");
     println!("  --timeout SECS         Finger wait timeout in seconds (default: 15)");
     println!("  --raw                  Write raw 12-bit PGM instead of normalized 8-bit");
+    println!("  -v, --verbose          Print step-by-step protocol and calibration diagnostics");
 }
 
 fn main() {
@@ -259,6 +297,7 @@ fn main() {
     let mut device_spec: Option<String> = None;
     let mut timeout_secs: u64 = 15;
     let mut raw_12bit = false;
+    let mut verbose = false;
     let mut positional: Vec<String> = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -267,6 +306,7 @@ fn main() {
                 print_usage();
                 return;
             }
+            "-v" | "--verbose" => verbose = true,
             "--device" => match args.next() {
                 Some(val) => device_spec = Some(val),
                 None => {
@@ -294,21 +334,35 @@ fn main() {
     let cmd = positional.first().map(String::as_str);
     match cmd {
         None | Some("probe") => cmd_probe(),
-        Some("info") => cmd_info(device_spec.as_deref()),
-        Some("tls-test") => cmd_tls_test(device_spec.as_deref()),
+        Some("info") => cmd_info(device_spec.as_deref(), verbose),
+        Some("tls-test") => cmd_tls_test(device_spec.as_deref(), verbose),
         Some("capture-cal") => {
             let out = positional
                 .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("clear.pgm"));
-            cmd_capture(device_spec.as_deref(), false, true, timeout_secs, out);
+            cmd_capture(
+                device_spec.as_deref(),
+                false,
+                true,
+                timeout_secs,
+                out,
+                verbose,
+            );
         }
         Some("capture") => {
             let out = positional
                 .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("fingerprint.pgm"));
-            cmd_capture(device_spec.as_deref(), true, raw_12bit, timeout_secs, out);
+            cmd_capture(
+                device_spec.as_deref(),
+                true,
+                raw_12bit,
+                timeout_secs,
+                out,
+                verbose,
+            );
         }
         Some(other) => {
             eprintln!("Unknown subcommand: {other}");
