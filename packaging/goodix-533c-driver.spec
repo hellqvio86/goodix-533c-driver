@@ -44,6 +44,9 @@ fi
 %{_licensedir}/%{name}/LICENSE
 
 %changelog
+* Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.2.5-1
+- Fix 500ms FDT-down re-arm race by arming once and polling silently; add goodix_533c_wait_finger_up (0x34) and AWAIT_FINGER_OFF handling in libfprint driver
+
 * Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.2.4-1
 - Remove 4x4 readout fixed-pattern grid, invert to NBIS dark-ridge polarity, capture background at dac_h with 150ms settle delay, add 2x bilinear upscaling in libfprint driver, and add make install/uninstall-libfprint-fedora targets; verified live enrollment, verification, and PAM login
 

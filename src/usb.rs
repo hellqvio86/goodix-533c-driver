@@ -318,8 +318,8 @@ impl GoodixUsb {
         Ok(reply.map(|m| m.payload).unwrap_or_default())
     }
 
-    /// Wait for finger down via FDT (`0x32`).
-    pub fn fdt_down(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError> {
+    /// Arm finger-down detection (`0x32`) and verify ACK without blocking on the event.
+    pub fn arm_fdt_down(&self, payload: &[u8]) -> Result<(), UsbError> {
         let packet = protocol::encode_mcu_usb_packet(CMD_MCU_SWITCH_TO_FDT_DOWN, payload, true)?;
         self.write_raw(&packet)?;
         let ack_msg = self.read_mcu_message(true)?;
@@ -331,6 +331,27 @@ impl GoodixUsb {
             }
             .into());
         }
+        Ok(())
+    }
+
+    /// Arm finger-up detection (`0x34`) and verify ACK without blocking on the event.
+    pub fn arm_fdt_up(&self, payload: &[u8]) -> Result<(), UsbError> {
+        let packet = protocol::encode_mcu_usb_packet(CMD_MCU_SWITCH_TO_FDT_UP, payload, true)?;
+        self.write_raw(&packet)?;
+        let ack_msg = self.read_mcu_message(true)?;
+        let ack = protocol::decode_ack(&ack_msg.payload)?;
+        if ack.command != CMD_MCU_SWITCH_TO_FDT_UP {
+            return Err(ProtocolError::UnexpectedCommand {
+                expected: CMD_MCU_SWITCH_TO_FDT_UP,
+                actual: ack.command,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Poll for an armed FDT event packet (`0x32` or `0x34`) up to `timeout`.
+    pub fn poll_fdt_event(&self, timeout: Duration) -> Result<Vec<u8>, UsbError> {
         let pack = self.read_pack_timeout(timeout)?;
         if pack.flags != FLAGS_MESSAGE_PROTOCOL {
             return Err(ProtocolError::UnexpectedFlags {
@@ -343,29 +364,16 @@ impl GoodixUsb {
         Ok(msg.payload)
     }
 
+    /// Wait for finger down via FDT (`0x32`).
+    pub fn fdt_down(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError> {
+        self.arm_fdt_down(payload)?;
+        self.poll_fdt_event(timeout)
+    }
+
     /// Wait for finger up via FDT (`0x34`).
     pub fn fdt_up(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError> {
-        let packet = protocol::encode_mcu_usb_packet(CMD_MCU_SWITCH_TO_FDT_UP, payload, true)?;
-        self.write_raw(&packet)?;
-        let ack_msg = self.read_mcu_message(true)?;
-        let ack = protocol::decode_ack(&ack_msg.payload)?;
-        if ack.command != CMD_MCU_SWITCH_TO_FDT_UP {
-            return Err(ProtocolError::UnexpectedCommand {
-                expected: CMD_MCU_SWITCH_TO_FDT_UP,
-                actual: ack.command,
-            }
-            .into());
-        }
-        let pack = self.read_pack_timeout(timeout)?;
-        if pack.flags != FLAGS_MESSAGE_PROTOCOL {
-            return Err(ProtocolError::UnexpectedFlags {
-                expected: FLAGS_MESSAGE_PROTOCOL,
-                actual: pack.flags,
-            }
-            .into());
-        }
-        let msg = protocol::decode_mcu_message(&pack.payload, true)?;
-        Ok(msg.payload)
+        self.arm_fdt_up(payload)?;
+        self.poll_fdt_event(timeout)
     }
 
     /// Put sensor/MCU into sleep mode (`0x60`).

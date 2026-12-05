@@ -112,7 +112,7 @@ Goal: reliable, repeatable finger images on real `27c6:533c` hardware.
   - Re-calibrate on open or after sleep? Document policy.
   - Guard against divide-by-zero / flat frames (already partially handled;
     ensure all paths covered).
-- [ ] **C.3 FDT robustness**
+- [x] **C.3 FDT robustness**
   - Handle finger-up / timeout / spurious events cleanly.
   - Expose configurable timeout and cancel path from CLI and FFI.
 - [ ] **C.4 Image quality / diagnostics**

@@ -44,12 +44,21 @@ int32_t goodix_533c_firmware_version(
 );
 
 /* Wait for finger down (up to timeout_ms) and write width*height 8-bit grayscale bytes.
+ * Keeps FDT armed across GOODIX_533C_ERR_TIMEOUT polls without resending USB commands.
  * Returns GOODIX_533C_OK (0) on success, or a negative Goodix533cStatus code. */
 int32_t goodix_533c_capture(
     Goodix533cHandle *handle,
     uint32_t timeout_ms,
     uint8_t *out_buf,
     size_t out_len
+);
+
+/* Wait for finger lift (up to timeout_ms) after a capture.
+ * Keeps FDT-up armed across GOODIX_533C_ERR_TIMEOUT polls without resending USB commands.
+ * Returns GOODIX_533C_OK (0) when the finger is lifted, or a negative Goodix533cStatus code. */
+int32_t goodix_533c_wait_finger_up(
+    Goodix533cHandle *handle,
+    uint32_t timeout_ms
 );
 
 /* Put sensor into sleep mode and free handle. */
