@@ -13,3 +13,49 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 nusb = "0.2"
 openssl = "0.10"
+
+[package.metadata.deb]
+maintainer = "Olof Hellqvist <olof.hellqvist@gmail.com>"
+copyright = "2026, Olof Hellqvist"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+Open-source Rust Linux driver and C-ABI shared library for Goodix 27c6:533c
+(GF5288 / 53xc family) USB fingerprint sensors."""
+depends = "$auto, udev"
+section = "utils"
+priority = "optional"
+maintainer-scripts = "packaging/debian"
+assets = [
+    ["target/release/goodix-533c-driver", "usr/bin/goodix-533c-driver", "755"],
+    ["target/release/libgoodix_533c.so", "usr/lib/x86_64-linux-gnu/libgoodix_533c.so", "755"],
+    ["include/goodix_533c.h", "usr/include/goodix_533c.h", "644"],
+    ["udev/60-goodix-533c.rules", "usr/lib/udev/rules.d/60-goodix-533c.rules", "644"],
+    ["README.md", "usr/share/doc/goodix-533c-driver/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/goodix-533c-driver", dest = "/usr/bin/goodix-533c-driver", mode = "755" },
+    { source = "target/release/libgoodix_533c.so", dest = "/usr/lib64/libgoodix_533c.so", mode = "755" },
+    { source = "include/goodix_533c.h", dest = "/usr/include/goodix_533c.h", mode = "644" },
+    { source = "udev/60-goodix-533c.rules", dest = "/usr/lib/udev/rules.d/60-goodix-533c.rules", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/goodix-533c-driver/README.md", mode = "644", doc = true },
+    { source = "LICENSE", dest = "/usr/share/licenses/goodix-533c-driver/LICENSE", mode = "644", doc = true },
+]
+post_install_script = """
+/sbin/ldconfig || true
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules || true
+  udevadm trigger -s usb -a idVendor=27c6 || true
+fi
+"""
+post_uninstall_script = """
+/sbin/ldconfig || true
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules || true
+fi
+"""
+
+[package.metadata.generate-rpm.requires]
+openssl-libs = "*"
+systemd-udev = "*"

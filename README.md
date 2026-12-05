@@ -71,6 +71,27 @@ make release
 #   target/release/libgoodix_533c.so
 ```
 
+### 5. Build RPM & DEB Packages (in Containers)
+
+Packages are built cleanly inside Fedora 45 (`packaging/Dockerfile.rpm`) and Debian Bookworm (`packaging/Dockerfile.deb`) containers and exported into `dist/`:
+
+```bash
+# Build Fedora 45 RPM -> dist/goodix-533c-driver-0.1.0-1.fc45.x86_64.rpm
+make rpm
+
+# Build Debian/Ubuntu DEB -> dist/goodix-533c-driver_0.1.0_amd64.deb
+make deb
+
+# Build both (override with CONTAINER_TOOL=podman or FEDORA_VERSION=45)
+make packages
+```
+
+Install the built RPM on Fedora:
+
+```bash
+sudo dnf install ./dist/goodix-533c-driver-*.fc45.x86_64.rpm
+```
+
 ---
 
 ## Linting & Testing

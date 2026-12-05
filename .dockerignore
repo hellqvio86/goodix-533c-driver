@@ -1,0 +1,6 @@
+blob/
+target/
+dist/
+.git/
+*.deb
+*.rpm

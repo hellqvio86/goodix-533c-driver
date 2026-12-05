@@ -1,0 +1,48 @@
+Name:           goodix-533c-driver
+Version:        %{_pkg_version}
+Release:        1%{?dist}
+Summary:        Open-source Rust Linux driver for Goodix 27c6:533c (GF5288) fingerprint sensors
+
+License:        MIT
+URL:            https://github.com/hellqvio86/goodix-533c-driver
+
+Requires:       openssl-libs
+Requires:       systemd-udev
+
+%description
+Open-source Rust Linux driver, CLI tool, and C-ABI shared library
+(libgoodix_533c.so) for Goodix 27c6:533c (GF5288 / 53xc family) USB
+fingerprint sensors.
+
+%install
+install -D -m 0755 %{_src_dir}/target/release/goodix-533c-driver %{buildroot}%{_bindir}/goodix-533c-driver
+install -D -m 0755 %{_src_dir}/target/release/libgoodix_533c.so %{buildroot}%{_libdir}/libgoodix_533c.so
+install -D -m 0644 %{_src_dir}/include/goodix_533c.h %{buildroot}%{_includedir}/goodix_533c.h
+install -D -m 0644 %{_src_dir}/udev/60-goodix-533c.rules %{buildroot}/usr/lib/udev/rules.d/60-goodix-533c.rules
+install -D -m 0644 %{_src_dir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
+install -D -m 0644 %{_src_dir}/LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
+
+%post
+/sbin/ldconfig || :
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules || :
+    udevadm trigger -s usb -a idVendor=27c6 || :
+fi
+
+%postun
+/sbin/ldconfig || :
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules || :
+fi
+
+%files
+%{_bindir}/goodix-533c-driver
+%{_libdir}/libgoodix_533c.so
+%{_includedir}/goodix_533c.h
+/usr/lib/udev/rules.d/60-goodix-533c.rules
+%{_docdir}/%{name}/README.md
+%{_licensedir}/%{name}/LICENSE
+
+%changelog
+* Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.1.0-1
+- Initial Fedora 45 RPM package for Goodix 27c6:533c Rust driver

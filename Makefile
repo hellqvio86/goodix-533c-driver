@@ -1,4 +1,7 @@
-.PHONY: fmt fmt-check lint test check build release clean
+CONTAINER_TOOL ?= docker
+FEDORA_VERSION ?= 45
+
+.PHONY: fmt fmt-check lint test check build release rpm deb packages clean
 
 fmt:
 	cargo fmt
@@ -20,5 +23,23 @@ build:
 release:
 	cargo build --release
 
+rpm:
+	mkdir -p dist
+	$(CONTAINER_TOOL) build \
+		--build-arg FEDORA_VERSION=$(FEDORA_VERSION) \
+		--target export \
+		--output type=local,dest=dist \
+		-f packaging/Dockerfile.rpm .
+
+deb:
+	mkdir -p dist
+	$(CONTAINER_TOOL) build \
+		--target export \
+		--output type=local,dest=dist \
+		-f packaging/Dockerfile.deb .
+
+packages: rpm deb
+
 clean:
 	cargo clean
+	rm -rf dist

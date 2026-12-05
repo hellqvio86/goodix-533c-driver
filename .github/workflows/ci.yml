@@ -43,3 +43,43 @@ jobs:
 
       - name: Build release binary and cdylib
         run: cargo build --release
+
+  package-rpm:
+    name: Build RPM (Fedora Container)
+    needs: check-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Build RPM package in container
+        run: make rpm
+
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        with:
+          name: goodix-533c-driver-rpm
+          path: dist/*.rpm
+
+  package-deb:
+    name: Build DEB (Debian Container)
+    needs: check-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Build DEB package in container
+        run: make deb
+
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        with:
+          name: goodix-533c-driver-deb
+          path: dist/*.deb

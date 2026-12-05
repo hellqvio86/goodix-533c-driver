@@ -1,12 +1,14 @@
 # Proprietary vendor binaries / extracted blobs (do not commit)
 blob/
 *.deb
+*.rpm
 *.so
 *.so.*
 *.tar.*
 
 # Build artifacts
 /target/
+/dist/
 build/
 *.o
 *.a
