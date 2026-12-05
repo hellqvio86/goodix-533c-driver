@@ -1,4 +1,5 @@
-FROM rust:1-bookworm AS builder
+ARG RUST_DEBIAN_DIGEST=sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
+FROM rust:1-bookworm@${RUST_DEBIAN_DIGEST} AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

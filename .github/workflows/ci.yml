@@ -169,12 +169,14 @@ jobs:
           path: dist/goodix-533c-libfprint-*-debian-*.tar.gz
 
   release:
-    name: Publish GitHub Release (RPM, DEB & libfprint)
-    needs: [package-rpm, package-deb, package-libfprint-fedora, package-libfprint-debian]
+    name: Publish GitHub Release (RPM, DEB, libfprint, SBOM & Attestations)
+    needs: [msrv, package-rpm, package-deb, package-libfprint-fedora, package-libfprint-debian]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -203,6 +205,28 @@ jobs:
           name: goodix-533c-libfprint-debian
           path: release-assets
 
+      - name: Generate CycloneDX SBOM and build metadata
+        run: |
+          VERSION="$(grep -m1 '^version =' Cargo.toml | cut -d '"' -f 2)"
+          python3 packaging/generate-sbom.py Cargo.toml Cargo.lock "release-assets/goodix-533c-driver-${VERSION}.cdx.json"
+          cat <<EOF > release-assets/BUILD_METADATA.json
+          {
+            "version": "${VERSION}",
+            "git_commit": "${GITHUB_SHA}",
+            "git_ref": "${GITHUB_REF}",
+            "libfprint_commit": "e7d5dff00aec813df43ed8d13dcd5b5e6ee1ca9b",
+            "fedora_base": "fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c",
+            "debian_base": "rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85",
+            "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          (cd release-assets && sha256sum *.rpm *.deb *.tar.gz *.cdx.json BUILD_METADATA.json > SHA256SUMS.txt)
+
+      - name: Generate SLSA build provenance attestations
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: release-assets/*
+
       - name: Publish release if tag does not exist
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -213,7 +237,6 @@ jobs:
             echo "Release ${TAG} already exists; skipping."
             exit 0
           fi
-          (cd release-assets && sha256sum *.rpm *.deb *.tar.gz > SHA256SUMS.txt)
           gh release create "${TAG}" release-assets/* \
             --title "goodix-533c-driver ${TAG}" \
             --generate-notes

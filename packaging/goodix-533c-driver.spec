@@ -51,6 +51,9 @@ fi
 %{_licensedir}/%{name}/LICENSE
 
 %changelog
+* Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.3.3-1
+- Pin container base image digests, publish CycloneDX 1.5 SBOM, BUILD_METADATA.json, and GitHub SLSA build provenance attestations
+
 * Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.3.2-1
 - Add persistent PackStream USB receive framing, bounded pack sizes, absolute deadlines, strict ACK validation, verified-only 27c6:533c PID support, hardened TLS 1.2 PSK + constant-time CBC + zeroize, C ABI open_ex/last_error_code, pinned libfprint v1.94.100, Debian multiarch, MSRV 1.88 CI, and C header smoke test
 

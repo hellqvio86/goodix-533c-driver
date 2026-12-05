@@ -370,7 +370,7 @@ advertised Debian architecture.
 **Acceptance:** install, upgrade, failed install, uninstall, and rollback are repeatable and
 leave the host in a known state.
 
-### [ ] P1.12 Make release artifacts reproducible and verifiable
+### [x] P1.12 Make release artifacts reproducible and verifiable
 
 **Files:** `.github/workflows/ci.yml`, packaging Dockerfiles
 
