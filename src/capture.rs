@@ -80,7 +80,16 @@ impl fmt::Display for CaptureError {
     }
 }
 
-impl std::error::Error for CaptureError {}
+impl std::error::Error for CaptureError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Usb(err) => Some(err),
+            Self::Tls(err) => Some(err),
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 impl From<UsbError> for CaptureError {
     fn from(value: UsbError) -> Self {
@@ -254,7 +263,8 @@ pub fn capture_raw_frame<T: GoodixTransport>(
         return Err(CaptureError::InvalidImagePayload(tls_pack.len()));
     }
     let decrypted = tls.decrypt_record(&tls_pack[9..])?;
-    if decrypted.len() < PACKED_IMAGE_BYTES {
+    // GF5288_GM168SEC_APP_13016 appends a 4-byte trailer after the 14,256 packed pixel bytes (14,260 total).
+    if decrypted.len() < PACKED_IMAGE_BYTES || decrypted.len() > PACKED_IMAGE_BYTES + 4 {
         return Err(CaptureError::InvalidImagePayload(decrypted.len()));
     }
     Ok(decode_12bit_image(&decrypted[..PACKED_IMAGE_BYTES]))
@@ -538,6 +548,55 @@ mod tests {
         assert_eq!(
             normalize_with_background(&bg, &bg),
             vec![255, 255, 255, 255]
+        );
+    }
+
+    #[test]
+    fn full_frame_normalization_removes_4x4_grid_and_vignette_preserving_ridges() {
+        let mut frame = vec![0u16; SENSOR_PIXELS];
+        let bg = vec![2000u16; SENSOR_PIXELS];
+        for y in 0..SENSOR_HEIGHT {
+            for x in 0..SENSOR_WIDTH {
+                // Strong 4x4 readout offset (+/- 200) + strong linear vignette (0..1000)
+                let grid = ((y % 4) * 70 + (x % 4) * 45) as i32;
+                let vignette = ((x * 8 + y * 5) as i32).min(1000);
+                // Synthetic 8-pixel-period vertical ridges (amplitude 120)
+                let ridge = if (x % 8) < 4 { 120 } else { 0 };
+                frame[y * SENSOR_WIDTH + x] = (1500 + grid + vignette + ridge) as u16;
+            }
+        }
+        let out = normalize_with_background(&frame, &bg);
+        assert_eq!(out.len(), SENSOR_PIXELS);
+
+        // Ridge columns (x % 8 < 4) must be consistently darker than valley columns (x % 8 >= 4)
+        let mut ridge_sum = 0u64;
+        let mut ridge_cnt = 0u64;
+        let mut valley_sum = 0u64;
+        let mut valley_cnt = 0u64;
+        for y in 12..(SENSOR_HEIGHT - 12) {
+            for x in 12..(SENSOR_WIDTH - 12) {
+                let v = u64::from(out[y * SENSOR_WIDTH + x]);
+                if (x % 8) < 4 {
+                    ridge_sum += v;
+                    ridge_cnt += 1;
+                } else {
+                    valley_sum += v;
+                    valley_cnt += 1;
+                }
+            }
+        }
+        let ridge_mean = ridge_sum / ridge_cnt;
+        let valley_mean = valley_sum / valley_cnt;
+        assert!(
+            valley_mean > ridge_mean + 80,
+            "expected dark ridges vs bright valleys (ridge_mean={ridge_mean}, valley_mean={valley_mean})"
+        );
+
+        // Saturated / flat full frames must not panic
+        let saturated = vec![4095u16; SENSOR_PIXELS];
+        assert_eq!(
+            normalize_with_background(&saturated, &bg).len(),
+            SENSOR_PIXELS
         );
     }
 

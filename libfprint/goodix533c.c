@@ -27,9 +27,6 @@ G_DEFINE_TYPE (FpiDeviceGoodix533c, fpi_device_goodix533c, FP_TYPE_IMAGE_DEVICE)
 
 static const FpIdEntry id_table[] = {
   { .vid = 0x27c6, .pid = 0x533c },
-  { .vid = 0x27c6, .pid = 0x538c },
-  { .vid = 0x27c6, .pid = 0x530c },
-  { .vid = 0x27c6, .pid = 0x5840 },
   { .vid = 0, .pid = 0 },
 };
 
@@ -189,13 +186,14 @@ dev_open (FpImageDevice *dev)
   guint8 bus = g_usb_device_get_bus (usb_dev);
   guint8 addr = g_usb_device_get_address (usb_dev);
 
-  self->handle = goodix_533c_open_bus_addr (bus, addr);
-  if (!self->handle)
+  int32_t rc = goodix_533c_open_bus_addr_ex (bus, addr, &self->handle);
+  if (rc != GOODIX_533C_OK || !self->handle)
     {
       GError *err = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
-                                              "goodix_533c_open_bus_addr(%u,%u) failed: %s",
+                                              "goodix_533c_open_bus_addr_ex(%u,%u) failed (%d): %s",
                                               bus,
                                               addr,
+                                              rc,
                                               goodix_533c_last_error ());
       fpi_image_device_open_complete (dev, err);
       return;

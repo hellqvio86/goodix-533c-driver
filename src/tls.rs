@@ -1,6 +1,11 @@
 //! Pure-Rust TLS 1.2 PSK server (`TLS_PSK_WITH_AES_128_CBC_SHA256`, RFC 5487 / RFC 5246)
-//! for Goodix 53xc (`GM168SEC_APP_13016`) over USB. Zero OpenSSL / C crypto dependencies.
+//! for Goodix `27c6:533c` (`GM168SEC_APP_13016`) over USB. Zero OpenSSL / C crypto dependencies.
+//!
+//! Security note: Goodix factory sensors ship with an all-zero 32-byte PSK (`DEFAULT_PSK`).
+//! Checking the PSK SHA-256 hash verifies the sensor uses the expected factory key, but does
+//! NOT authenticate the USB peer against an active attacker who knows the public all-zero key.
 
+use std::error::Error;
 use std::fmt;
 use std::io;
 use std::time::Duration;
@@ -10,7 +15,8 @@ use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use aes::Aes128;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConstantTimeEq};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::protocol::{
     self, ProtocolError, CMD_REQUEST_TLS_CONNECTION, FLAGS_TLS_HANDSHAKE, USB_CHUNK_SIZE,
@@ -21,7 +27,7 @@ type HmacSha256 = Hmac<Sha256>;
 type Aes128CbcEnc = cbc::Encryptor<Aes128>;
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
 
-/// Default all-zero 32-byte PSK provisioned on Goodix 53xc devices.
+/// Default all-zero 32-byte PSK provisioned on Goodix `27c6:533c` devices.
 pub const DEFAULT_PSK: [u8; 32] = [0u8; 32];
 
 /// SHA-256 of `DEFAULT_PSK`, returned by `preset_psk_read(0xbb020001, 32, 0)`.
@@ -30,8 +36,12 @@ pub const DEFAULT_PSK_SHA256: [u8; 32] = [
     0x08, 0x97, 0x14, 0x85, 0x6e, 0xe2, 0x33, 0xb3, 0x90, 0x2a, 0x59, 0x1d, 0x0d, 0x5f, 0x29, 0x25,
 ];
 
+const TLS_VERSION_1_0: [u8; 2] = [0x03, 0x01];
 const TLS_VERSION_1_2: [u8; 2] = [0x03, 0x03];
 const CIPHER_PSK_AES128_CBC_SHA256: [u8; 2] = [0x00, 0xae];
+
+/// RFC 5246 §6.2.3 maximum encrypted TLS record payload length (16 KiB + 2 KiB overhead).
+const MAX_TLS_RECORD_LEN: usize = 16 * 1024 + 2048;
 
 const RECORD_CHANGE_CIPHER_SPEC: u8 = 20;
 const RECORD_ALERT: u8 = 21;
@@ -51,6 +61,7 @@ const BLOCK_LEN: usize = 16;
 pub enum TlsError {
     Usb(UsbError),
     Handshake(String),
+    RecordAuthFailed,
     Decrypt(String),
     PskMismatch { actual_sha256: Vec<u8> },
     Io(io::Error),
@@ -61,6 +72,7 @@ impl fmt::Display for TlsError {
         match self {
             Self::Usb(err) => write!(f, "USB error during TLS: {err}"),
             Self::Handshake(msg) => write!(f, "TLS-PSK handshake failed: {msg}"),
+            Self::RecordAuthFailed => write!(f, "TLS record authentication failed"),
             Self::Decrypt(msg) => write!(f, "TLS record decryption failed: {msg}"),
             Self::PskMismatch { actual_sha256 } => {
                 let hex: String = actual_sha256.iter().map(|b| format!("{b:02x}")).collect();
@@ -75,7 +87,15 @@ impl fmt::Display for TlsError {
     }
 }
 
-impl std::error::Error for TlsError {}
+impl Error for TlsError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Usb(err) => Some(err),
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 impl From<UsbError> for TlsError {
     fn from(value: UsbError) -> Self {
@@ -89,11 +109,13 @@ impl From<io::Error> for TlsError {
     }
 }
 
-/// Active TLS 1.2 `PSK-AES128-CBC-SHA256` server session.
+/// Active TLS 1.2 `PSK-AES128-CBC-SHA256` server session. Keys are zeroized on drop.
+#[derive(ZeroizeOnDrop)]
 pub struct GoodixTlsSession {
     client_mac_key: [u8; 32],
     client_enc_key: [u8; 16],
     client_seq: u64,
+    #[zeroize(skip)]
     rx_buf: Vec<u8>,
 }
 
@@ -124,21 +146,15 @@ impl GoodixTlsSession {
             .map_err(UsbError::Protocol)?;
         usb.write_raw(&pkt)?;
         let ack_msg = usb.read_mcu_message(true)?;
-        let ack = protocol::decode_ack(&ack_msg.payload).map_err(UsbError::Protocol)?;
-        if ack.command != CMD_REQUEST_TLS_CONNECTION {
-            return Err(UsbError::Protocol(ProtocolError::UnexpectedCommand {
-                expected: CMD_REQUEST_TLS_CONNECTION,
-                actual: ack.command,
-            })
-            .into());
-        }
+        protocol::verify_ack_message(&ack_msg, CMD_REQUEST_TLS_CONNECTION)
+            .map_err(UsbError::Protocol)?;
 
         let mut rx_buf = Vec::new();
         read_tls_usb_pack(usb, &mut rx_buf)?;
 
         // 2. Parse ClientHello and send ServerHello + ServerHelloDone.
         let mut hs = ServerHandshake::new(psk)?;
-        let (rec_type, ch_record) = next_record_from_usb(usb, &mut rx_buf)?;
+        let (rec_type, ch_record) = next_record_from_usb(usb, &mut rx_buf, true)?;
         if rec_type != RECORD_HANDSHAKE {
             return Err(TlsError::Handshake(format!(
                 "expected Handshake record (22) for ClientHello, got {rec_type}"
@@ -147,35 +163,27 @@ impl GoodixTlsSession {
         let server_flight_1 = hs.handle_client_hello(&ch_record)?;
         send_tls_usb_pack(usb, &server_flight_1)?;
 
-        // 3. Receive ClientKeyExchange + ChangeCipherSpec + encrypted Finished.
-        let mut got_cke = false;
-        let mut got_ccs = false;
+        // 3. Receive ClientKeyExchange -> ChangeCipherSpec -> encrypted Finished.
         let server_flight_2 = loop {
-            let (rtype, payload) = next_record_from_usb(usb, &mut rx_buf)?;
-            match rtype {
-                RECORD_HANDSHAKE if !got_cke => {
+            let (rtype, payload) = next_record_from_usb(usb, &mut rx_buf, false)?;
+            match (hs.state, rtype) {
+                (HandshakeState::AwaitClientKeyExchange, RECORD_HANDSHAKE) => {
                     hs.handle_client_key_exchange(&payload)?;
-                    got_cke = true;
                 }
-                RECORD_CHANGE_CIPHER_SPEC if got_cke && !got_ccs => {
-                    if payload != [0x01] {
-                        return Err(TlsError::Handshake(
-                            "invalid ChangeCipherSpec payload".into(),
-                        ));
-                    }
-                    got_ccs = true;
+                (HandshakeState::AwaitChangeCipherSpec, RECORD_CHANGE_CIPHER_SPEC) => {
+                    hs.handle_change_cipher_spec(&payload)?;
                 }
-                RECORD_HANDSHAKE if got_cke && got_ccs => {
+                (HandshakeState::AwaitClientFinished, RECORD_HANDSHAKE) => {
                     break hs.handle_client_finished(&payload)?;
                 }
-                RECORD_ALERT => {
+                (_, RECORD_ALERT) => {
                     return Err(TlsError::Handshake(format!(
                         "MCU sent TLS alert: {payload:02x?}"
                     )));
                 }
-                other => {
+                (state, other) => {
                     return Err(TlsError::Handshake(format!(
-                        "unexpected TLS record type {other} (cke={got_cke}, ccs={got_ccs})"
+                        "unexpected TLS record type {other} in state {state:?}"
                     )));
                 }
             }
@@ -195,9 +203,14 @@ impl GoodixTlsSession {
 
     /// Feed one or more encrypted TLS Application Data records from the MCU and decrypt all plaintext bytes.
     pub fn decrypt_record(&mut self, record: &[u8]) -> Result<Vec<u8>, TlsError> {
+        if self.rx_buf.len().saturating_add(record.len()) > MAX_TLS_RECORD_LEN * 4 {
+            return Err(TlsError::Decrypt(
+                "TLS receive buffer exceeded limit".into(),
+            ));
+        }
         self.rx_buf.extend_from_slice(record);
         let mut out = Vec::new();
-        while let Some((rec_type, payload)) = take_tls_record(&mut self.rx_buf)? {
+        while let Some((rec_type, payload)) = take_tls_record(&mut self.rx_buf, false)? {
             match rec_type {
                 RECORD_APPLICATION_DATA => {
                     let plain = decrypt_tls_record(
@@ -207,7 +220,11 @@ impl GoodixTlsSession {
                         RECORD_APPLICATION_DATA,
                         &payload,
                     )?;
-                    self.client_seq = self.client_seq.wrapping_add(1);
+                    // Advance sequence number strictly after authenticated decryption succeeds.
+                    self.client_seq = self
+                        .client_seq
+                        .checked_add(1)
+                        .ok_or_else(|| TlsError::Decrypt("TLS sequence number overflow".into()))?;
                     out.extend_from_slice(&plain);
                 }
                 RECORD_ALERT => {
@@ -226,11 +243,25 @@ impl GoodixTlsSession {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandshakeState {
+    AwaitClientHello,
+    AwaitClientKeyExchange,
+    AwaitChangeCipherSpec,
+    AwaitClientFinished,
+    Established,
+}
+
 /// Sans-I/O TLS 1.2 `PSK-AES128-CBC-SHA256` server handshake state machine.
+/// All secret material is zeroized on drop.
+#[derive(ZeroizeOnDrop)]
 struct ServerHandshake {
+    #[zeroize(skip)]
+    state: HandshakeState,
     psk: [u8; 32],
     client_random: [u8; 32],
     server_random: [u8; 32],
+    #[zeroize(skip)]
     transcript: Sha256,
     master_secret: [u8; 48],
     client_mac_key: [u8; 32],
@@ -247,6 +278,7 @@ impl ServerHandshake {
         getrandom::getrandom(&mut server_random)
             .map_err(|e| TlsError::Handshake(format!("RNG failed: {e}")))?;
         Ok(Self {
+            state: HandshakeState::AwaitClientHello,
             psk,
             client_random: [0u8; 32],
             server_random,
@@ -262,18 +294,32 @@ impl ServerHandshake {
     }
 
     fn handle_client_hello(&mut self, record_payload: &[u8]) -> Result<Vec<u8>, TlsError> {
+        if self.state != HandshakeState::AwaitClientHello {
+            return Err(TlsError::Handshake("unexpected ClientHello".into()));
+        }
         let (msg_type, body, raw_msg) = parse_handshake_msg(record_payload)?;
         if msg_type != HS_CLIENT_HELLO {
             return Err(TlsError::Handshake(format!(
                 "expected ClientHello (1), got {msg_type}"
             )));
         }
-        // ClientHello: version(2) | random(32) | sid_len(1) | sid | cs_len(2) | cs...
+        // ClientHello: version(2) | random(32) | sid_len(1) | sid | cs_len(2) | cs | comp_len(1) | comp | [ext_len(2) | exts]
         if body.len() < 35 {
             return Err(TlsError::Handshake("ClientHello too short".into()));
         }
+        if body[0..2] != TLS_VERSION_1_2 {
+            return Err(TlsError::Handshake(format!(
+                "unsupported ClientHello version {:02x}{:02x}",
+                body[0], body[1]
+            )));
+        }
         self.client_random.copy_from_slice(&body[2..34]);
         let sid_len = body[34] as usize;
+        if sid_len > 32 {
+            return Err(TlsError::Handshake(
+                "ClientHello session_id_len > 32".into(),
+            ));
+        }
         let cs_offset = 35 + sid_len;
         if body.len() < cs_offset + 2 {
             return Err(TlsError::Handshake(
@@ -281,25 +327,78 @@ impl ServerHandshake {
             ));
         }
         let cs_len = u16::from_be_bytes([body[cs_offset], body[cs_offset + 1]]) as usize;
-        if !cs_len.is_multiple_of(2) || body.len() < cs_offset + 2 + cs_len {
+        if cs_len == 0 || !cs_len.is_multiple_of(2) || body.len() < cs_offset + 2 + cs_len {
             return Err(TlsError::Handshake(
                 "malformed ClientHello cipher suites".into(),
             ));
         }
         let offered = &body[cs_offset + 2..cs_offset + 2 + cs_len];
-        let supports_suite = offered
+        if !offered
             .as_chunks::<2>()
             .0
-            .contains(&CIPHER_PSK_AES128_CBC_SHA256);
-        if !supports_suite {
+            .contains(&CIPHER_PSK_AES128_CBC_SHA256)
+        {
             return Err(TlsError::Handshake(
                 "client did not offer TLS_PSK_WITH_AES_128_CBC_SHA256 (0x00ae)".into(),
             ));
         }
 
+        // Validate compression methods (must include null compression 0x00)
+        let comp_offset = cs_offset + 2 + cs_len;
+        if body.len() < comp_offset + 1 {
+            return Err(TlsError::Handshake(
+                "ClientHello missing compression methods".into(),
+            ));
+        }
+        let comp_len = body[comp_offset] as usize;
+        if comp_len == 0 || body.len() < comp_offset + 1 + comp_len {
+            return Err(TlsError::Handshake(
+                "malformed ClientHello compression methods".into(),
+            ));
+        }
+        let comp_methods = &body[comp_offset + 1..comp_offset + 1 + comp_len];
+        if !comp_methods.contains(&0x00) {
+            return Err(TlsError::Handshake(
+                "ClientHello does not offer null compression".into(),
+            ));
+        }
+
+        // Validate optional extensions vector boundaries strictly
+        let ext_offset = comp_offset + 1 + comp_len;
+        if ext_offset != body.len() {
+            if body.len() < ext_offset + 2 {
+                return Err(TlsError::Handshake(
+                    "truncated ClientHello extensions".into(),
+                ));
+            }
+            let ext_total = u16::from_be_bytes([body[ext_offset], body[ext_offset + 1]]) as usize;
+            if body.len() != ext_offset + 2 + ext_total {
+                return Err(TlsError::Handshake(
+                    "malformed ClientHello extensions length".into(),
+                ));
+            }
+            let mut pos = ext_offset + 2;
+            let end = pos + ext_total;
+            while pos < end {
+                if pos + 4 > end {
+                    return Err(TlsError::Handshake(
+                        "truncated ClientHello extension header".into(),
+                    ));
+                }
+                let elen = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+                pos += 4;
+                if pos + elen > end {
+                    return Err(TlsError::Handshake(
+                        "truncated ClientHello extension data".into(),
+                    ));
+                }
+                pos += elen;
+            }
+        }
+
         self.transcript.update(raw_msg);
 
-        // Build ServerHello: version(2) | server_random(32) | sid_len(0) | cipher(0x00ae) | comp(0)
+        // Build ServerHello (no extensions negotiated) + ServerHelloDone
         let mut sh_body = Vec::with_capacity(38);
         sh_body.extend_from_slice(&TLS_VERSION_1_2);
         sh_body.extend_from_slice(&self.server_random);
@@ -311,6 +410,7 @@ impl ServerHandshake {
 
         self.transcript.update(&sh_msg);
         self.transcript.update(&shd_msg);
+        self.state = HandshakeState::AwaitClientKeyExchange;
 
         let mut flight = Vec::new();
         flight.extend_from_slice(&wrap_tls_record(RECORD_HANDSHAKE, &sh_msg));
@@ -319,6 +419,9 @@ impl ServerHandshake {
     }
 
     fn handle_client_key_exchange(&mut self, record_payload: &[u8]) -> Result<(), TlsError> {
+        if self.state != HandshakeState::AwaitClientKeyExchange {
+            return Err(TlsError::Handshake("unexpected ClientKeyExchange".into()));
+        }
         let (msg_type, body, raw_msg) = parse_handshake_msg(record_payload)?;
         if msg_type != HS_CLIENT_KEY_EXCHANGE {
             return Err(TlsError::Handshake(format!(
@@ -337,53 +440,64 @@ impl ServerHandshake {
 
         self.transcript.update(raw_msg);
         self.derive_keys();
+        self.state = HandshakeState::AwaitChangeCipherSpec;
+        Ok(())
+    }
+
+    fn handle_change_cipher_spec(&mut self, payload: &[u8]) -> Result<(), TlsError> {
+        if self.state != HandshakeState::AwaitChangeCipherSpec {
+            return Err(TlsError::Handshake("unexpected ChangeCipherSpec".into()));
+        }
+        if payload != [0x01] {
+            return Err(TlsError::Handshake(
+                "invalid ChangeCipherSpec payload".into(),
+            ));
+        }
+        self.state = HandshakeState::AwaitClientFinished;
         Ok(())
     }
 
     fn derive_keys(&mut self) {
-        // RFC 4279 Section 2: premaster = [len(2), zeros(N), len(2), psk(N)]
-        let n = self.psk.len();
-        let len_be = (n as u16).to_be_bytes();
-        let mut premaster = Vec::with_capacity(4 + n * 2);
-        premaster.extend_from_slice(&len_be);
-        premaster.resize(2 + n, 0u8);
-        premaster.extend_from_slice(&len_be);
-        premaster.extend_from_slice(&self.psk);
+        let mut premaster = build_psk_premaster(&self.psk);
 
         let mut ms_seed = [0u8; 64];
         ms_seed[..32].copy_from_slice(&self.client_random);
         ms_seed[32..].copy_from_slice(&self.server_random);
-        let ms = prf_sha256(&premaster, b"master secret", &ms_seed, 48);
+        let mut ms = prf_sha256(&premaster, b"master secret", &ms_seed, 48);
         self.master_secret.copy_from_slice(&ms);
 
         let mut kb_seed = [0u8; 64];
         kb_seed[..32].copy_from_slice(&self.server_random);
         kb_seed[32..].copy_from_slice(&self.client_random);
-        // 32 (client MAC) + 32 (server MAC) + 16 (client AES-128) + 16 (server AES-128) = 96 bytes
-        let kb = prf_sha256(&self.master_secret, b"key expansion", &kb_seed, 96);
+        let mut kb = prf_sha256(&self.master_secret, b"key expansion", &kb_seed, 96);
         self.client_mac_key.copy_from_slice(&kb[0..32]);
         self.server_mac_key.copy_from_slice(&kb[32..64]);
         self.client_enc_key.copy_from_slice(&kb[64..80]);
         self.server_enc_key.copy_from_slice(&kb[80..96]);
+
+        premaster.zeroize();
+        ms.zeroize();
+        kb.zeroize();
     }
 
     fn handle_client_finished(&mut self, encrypted_record: &[u8]) -> Result<Vec<u8>, TlsError> {
+        if self.state != HandshakeState::AwaitClientFinished {
+            return Err(TlsError::Handshake("unexpected client Finished".into()));
+        }
         let plain = decrypt_tls_record(
             &self.client_enc_key,
             &self.client_mac_key,
             self.client_seq,
             RECORD_HANDSHAKE,
             encrypted_record,
-        )
-        .map_err(|e| TlsError::Handshake(format!("client Finished decrypt failed: {e}")))?;
-        self.client_seq = self.client_seq.wrapping_add(1);
+        )?;
+        self.client_seq += 1;
 
         let (msg_type, verify_data, raw_msg) = parse_handshake_msg(&plain)?;
         if msg_type != HS_FINISHED || verify_data.len() != 12 {
-            return Err(TlsError::Handshake(format!(
-                "invalid client Finished (type={msg_type}, len={})",
-                verify_data.len()
-            )));
+            return Err(TlsError::Handshake(
+                "invalid client Finished message".into(),
+            ));
         }
 
         let transcript_hash = self.transcript.clone().finalize();
@@ -395,7 +509,7 @@ impl ServerHandshake {
         );
         if !bool::from(verify_data.ct_eq(&expected)) {
             return Err(TlsError::Handshake(
-                "client Finished verify_data mismatch (wrong PSK?)".into(),
+                "client Finished verification failed".into(),
             ));
         }
 
@@ -412,7 +526,8 @@ impl ServerHandshake {
             RECORD_HANDSHAKE,
             &fin_msg,
         )?;
-        self.server_seq = self.server_seq.wrapping_add(1);
+        self.server_seq += 1;
+        self.state = HandshakeState::Established;
 
         let mut flight = Vec::new();
         flight.extend_from_slice(&wrap_tls_record(RECORD_CHANGE_CIPHER_SPEC, &[0x01]));
@@ -428,6 +543,18 @@ impl ServerHandshake {
             rx_buf,
         }
     }
+}
+
+/// RFC 4279 Section 2 PSK premaster secret: `[len(2B BE), 0x00 * N, len(2B BE), psk[0..N]]`.
+fn build_psk_premaster(psk: &[u8]) -> Vec<u8> {
+    let n = psk.len();
+    let len_be = (n as u16).to_be_bytes();
+    let mut premaster = Vec::with_capacity(4 + n * 2);
+    premaster.extend_from_slice(&len_be);
+    premaster.resize(2 + n, 0u8);
+    premaster.extend_from_slice(&len_be);
+    premaster.extend_from_slice(psk);
+    premaster
 }
 
 /// TLS 1.2 PRF using HMAC-SHA256 (RFC 5246 Section 5).
@@ -448,7 +575,6 @@ fn prf_sha256(secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> Vec<u
 }
 
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    // HMAC accepts keys of any length; new_from_slice cannot fail for HmacSha256.
     let mut mac = match HmacSha256::new_from_slice(key) {
         Ok(m) => m,
         Err(_) => unreachable!("HMAC-SHA256 accepts any key length"),
@@ -465,8 +591,7 @@ fn record_mac(
     content_type: u8,
     plaintext: &[u8],
 ) -> Result<[u8; 32], TlsError> {
-    let len = u16::try_from(plaintext.len())
-        .map_err(|_| TlsError::Decrypt("TLS plaintext exceeds 65535 bytes".into()))?;
+    let len = u16::try_from(plaintext.len()).map_err(|_| TlsError::RecordAuthFailed)?;
     let mut header = [0u8; 13];
     header[..8].copy_from_slice(&seq.to_be_bytes());
     header[8] = content_type;
@@ -503,6 +628,11 @@ fn encrypt_tls_record(
     Ok(buf)
 }
 
+/// Decrypt and authenticate a TLS 1.2 AES-128-CBC-SHA256 record.
+///
+/// Validates CBC padding and HMAC-SHA256 together and returns a single generic
+/// `TlsError::RecordAuthFailed` so padding failures are never externally distinguishable
+/// from MAC failures.
 fn decrypt_tls_record(
     enc_key: &[u8; 16],
     mac_key: &[u8; 32],
@@ -510,11 +640,11 @@ fn decrypt_tls_record(
     content_type: u8,
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, TlsError> {
-    if ciphertext.len() < BLOCK_LEN * 2 || !ciphertext.len().is_multiple_of(BLOCK_LEN) {
-        return Err(TlsError::Decrypt(format!(
-            "invalid CBC ciphertext length {}",
-            ciphertext.len()
-        )));
+    // Minimum valid TLS 1.2 CBC record: 16B IV + at least 48B (32B MAC + >=1B pad, block-aligned).
+    if ciphertext.len() < BLOCK_LEN + MAC_LEN + BLOCK_LEN
+        || !ciphertext.len().is_multiple_of(BLOCK_LEN)
+    {
+        return Err(TlsError::RecordAuthFailed);
     }
     let iv = &ciphertext[..BLOCK_LEN];
     let mut data = ciphertext[BLOCK_LEN..].to_vec();
@@ -523,30 +653,42 @@ fn decrypt_tls_record(
         dec.decrypt_block_mut(GenericArray::from_mut_slice(chunk));
     }
 
-    let pad_byte = *data
-        .last()
-        .ok_or_else(|| TlsError::Decrypt("empty decrypted block".into()))?;
-    let pad_total = usize::from(pad_byte) + 1;
-    if pad_total + MAC_LEN > data.len() {
-        return Err(TlsError::Decrypt("invalid TLS CBC padding length".into()));
-    }
-    let pad_start = data.len() - pad_total;
-    let mut pad_ok = 1u8;
-    for &b in &data[pad_start..] {
-        pad_ok &= b.ct_eq(&pad_byte).unwrap_u8();
-    }
-    if pad_ok != 1 {
-        return Err(TlsError::Decrypt("corrupted TLS CBC padding".into()));
-    }
+    let data_len = data.len();
+    let pad_byte = data[data_len - 1];
+    let raw_pad_total = usize::from(pad_byte) + 1;
+    let pad_in_bounds = Choice::from(u8::from(raw_pad_total + MAC_LEN <= data_len));
 
+    // Check up to the full 256-byte TLS CBC padding window in constant time.
+    let check_window = data_len.min(256);
+    let mut pad_bytes_ok = Choice::from(1u8);
+    for i in 0..check_window {
+        let idx = data_len - 1 - i;
+        let in_pad = Choice::from(u8::from(i < raw_pad_total));
+        let matches = data[idx].ct_eq(&pad_byte);
+        pad_bytes_ok &= (!in_pad) | matches;
+    }
+    let pad_ok = pad_in_bounds & pad_bytes_ok;
+
+    // Always compute HMAC-SHA256 even when padding is invalid to avoid early-exit oracle.
+    let safe_pad_total = if bool::from(pad_in_bounds) {
+        raw_pad_total
+    } else {
+        1
+    };
+    let pad_start = data_len - safe_pad_total;
     let content_end = pad_start - MAC_LEN;
     let plaintext = &data[..content_end];
     let received_mac = &data[content_end..pad_start];
     let expected_mac = record_mac(mac_key, seq, content_type, plaintext)?;
-    if !bool::from(received_mac.ct_eq(&expected_mac)) {
-        return Err(TlsError::Decrypt("TLS record HMAC-SHA256 mismatch".into()));
-    }
-    Ok(plaintext.to_vec())
+    let mac_ok = received_mac.ct_eq(&expected_mac);
+
+    let result = if bool::from(pad_ok & mac_ok) {
+        Ok(plaintext.to_vec())
+    } else {
+        Err(TlsError::RecordAuthFailed)
+    };
+    data.zeroize();
+    result
 }
 
 fn wrap_handshake_msg(msg_type: u8, body: &[u8]) -> Vec<u8> {
@@ -568,9 +710,9 @@ fn parse_handshake_msg(data: &[u8]) -> Result<(u8, &[u8], &[u8]), TlsError> {
     }
     let msg_type = data[0];
     let len = ((data[1] as usize) << 16) | ((data[2] as usize) << 8) | (data[3] as usize);
-    if data.len() < 4 + len {
+    if data.len() != 4 + len {
         return Err(TlsError::Handshake(format!(
-            "truncated handshake message (need {}, have {})",
+            "handshake message length mismatch (expected {}, have {})",
             4 + len,
             data.len()
         )));
@@ -588,12 +730,36 @@ fn wrap_tls_record(content_type: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn take_tls_record(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, TlsError> {
+fn take_tls_record(
+    buf: &mut Vec<u8>,
+    allow_tls10_record_version: bool,
+) -> Result<Option<(u8, Vec<u8>)>, TlsError> {
     if buf.len() < 5 {
         return Ok(None);
     }
     let rec_type = buf[0];
+    if !matches!(
+        rec_type,
+        RECORD_CHANGE_CIPHER_SPEC | RECORD_ALERT | RECORD_HANDSHAKE | RECORD_APPLICATION_DATA
+    ) {
+        return Err(TlsError::Handshake(format!(
+            "unsupported TLS record content type {rec_type}"
+        )));
+    }
+    let ver = [buf[1], buf[2]];
+    let ver_ok = ver == TLS_VERSION_1_2 || (allow_tls10_record_version && ver == TLS_VERSION_1_0);
+    if !ver_ok {
+        return Err(TlsError::Handshake(format!(
+            "unsupported TLS record version {:02x}{:02x}",
+            ver[0], ver[1]
+        )));
+    }
     let len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if len > MAX_TLS_RECORD_LEN {
+        return Err(TlsError::Handshake(format!(
+            "TLS record length {len} exceeds maximum {MAX_TLS_RECORD_LEN}"
+        )));
+    }
     if buf.len() < 5 + len {
         return Ok(None);
     }
@@ -614,6 +780,11 @@ fn read_tls_usb_pack<T: crate::usb::GoodixTransport>(
         })
         .into());
     }
+    if rx_buf.len().saturating_add(pack.payload.len()) > MAX_TLS_RECORD_LEN * 4 {
+        return Err(TlsError::Handshake(
+            "TLS handshake buffer exceeded limit".into(),
+        ));
+    }
     rx_buf.extend_from_slice(&pack.payload);
     Ok(())
 }
@@ -621,9 +792,10 @@ fn read_tls_usb_pack<T: crate::usb::GoodixTransport>(
 fn next_record_from_usb<T: crate::usb::GoodixTransport>(
     usb: &T,
     rx_buf: &mut Vec<u8>,
+    allow_tls10_record_version: bool,
 ) -> Result<(u8, Vec<u8>), TlsError> {
     for _ in 0..8 {
-        if let Some(rec) = take_tls_record(rx_buf)? {
+        if let Some(rec) = take_tls_record(rx_buf, allow_tls10_record_version)? {
             return Ok(rec);
         }
         read_tls_usb_pack(usb, rx_buf)?;
@@ -677,22 +849,20 @@ mod tests {
         let mut client_transcript = Sha256::new();
         let client_random = [0x42u8; 32];
 
-        // 1. ClientHello offering 0x00ae
         let mut ch_body = Vec::new();
         ch_body.extend_from_slice(&TLS_VERSION_1_2);
         ch_body.extend_from_slice(&client_random);
-        ch_body.push(0x00); // session id
+        ch_body.push(0x00);
         ch_body.extend_from_slice(&2u16.to_be_bytes());
         ch_body.extend_from_slice(&CIPHER_PSK_AES128_CBC_SHA256);
-        ch_body.push(1); // compression methods len
-        ch_body.push(0); // null compression
+        ch_body.push(1);
+        ch_body.push(0);
         let ch_msg = wrap_handshake_msg(HS_CLIENT_HELLO, &ch_body);
         client_transcript.update(&ch_msg);
 
-        // 2. Server handles ClientHello -> ServerHello + ServerHelloDone
         let mut s_flight1 = hs.handle_client_hello(&ch_msg)?;
-        let (t1, sh_msg) = take_tls_record(&mut s_flight1)?.unwrap();
-        let (t2, shd_msg) = take_tls_record(&mut s_flight1)?.unwrap();
+        let (t1, sh_msg) = take_tls_record(&mut s_flight1, false)?.unwrap();
+        let (t2, shd_msg) = take_tls_record(&mut s_flight1, false)?.unwrap();
         assert_eq!(t1, RECORD_HANDSHAKE);
         assert_eq!(t2, RECORD_HANDSHAKE);
         client_transcript.update(&sh_msg);
@@ -701,7 +871,6 @@ mod tests {
         let mut server_random = [0u8; 32];
         server_random.copy_from_slice(&sh_body[2..34]);
 
-        // 3. Client sends ClientKeyExchange
         let id = b"goodix";
         let mut cke_body = Vec::new();
         cke_body.extend_from_slice(&(id.len() as u16).to_be_bytes());
@@ -709,13 +878,9 @@ mod tests {
         let cke_msg = wrap_handshake_msg(HS_CLIENT_KEY_EXCHANGE, &cke_body);
         client_transcript.update(&cke_msg);
         hs.handle_client_key_exchange(&cke_msg)?;
+        hs.handle_change_cipher_spec(&[0x01])?;
 
-        // Derive client-side keys independently using client_psk
-        let mut premaster = Vec::new();
-        premaster.extend_from_slice(&(client_psk.len() as u16).to_be_bytes());
-        premaster.resize(2 + client_psk.len(), 0);
-        premaster.extend_from_slice(&(client_psk.len() as u16).to_be_bytes());
-        premaster.extend_from_slice(&client_psk);
+        let premaster = build_psk_premaster(&client_psk);
         let mut ms_seed = [0u8; 64];
         ms_seed[..32].copy_from_slice(&client_random);
         ms_seed[32..].copy_from_slice(&server_random);
@@ -733,7 +898,6 @@ mod tests {
         client_enc_key.copy_from_slice(&kb[64..80]);
         server_enc_key.copy_from_slice(&kb[80..96]);
 
-        // 4. Client sends encrypted Finished
         let chash = client_transcript.clone().finalize();
         let cfin_verify = prf_sha256(&ms, b"client finished", &chash, 12);
         let cfin_msg = wrap_handshake_msg(HS_FINISHED, &cfin_verify);
@@ -748,11 +912,10 @@ mod tests {
 
         let mut s_flight2 = hs.handle_client_finished(&cfin_enc)?;
 
-        // 5. Client verifies Server CCS + Server Finished
-        let (rt_ccs, ccs) = take_tls_record(&mut s_flight2)?.unwrap();
+        let (rt_ccs, ccs) = take_tls_record(&mut s_flight2, false)?.unwrap();
         assert_eq!(rt_ccs, RECORD_CHANGE_CIPHER_SPEC);
         assert_eq!(ccs, vec![0x01]);
-        let (rt_fin, sfin_enc) = take_tls_record(&mut s_flight2)?.unwrap();
+        let (rt_fin, sfin_enc) = take_tls_record(&mut s_flight2, false)?.unwrap();
         assert_eq!(rt_fin, RECORD_HANDSHAKE);
         let sfin_plain = decrypt_tls_record(
             &server_enc_key,
@@ -778,12 +941,39 @@ mod tests {
     }
 
     #[test]
+    fn rfc5246_prf_sha256_known_answer_vector() {
+        // Independent RFC 5246 TLS 1.2 PRF-SHA256 vector
+        let secret = [
+            0x9b, 0xbe, 0x43, 0x6b, 0xa9, 0x40, 0xf0, 0x17, 0xb1, 0x76, 0x52, 0x84, 0x9a, 0x71,
+            0xdb, 0x35,
+        ];
+        let seed = [
+            0xa0, 0xba, 0x9f, 0x93, 0x6c, 0xda, 0x31, 0x18, 0x27, 0xa6, 0xf7, 0x96, 0xff, 0xd5,
+            0x19, 0x8c,
+        ];
+        let expected = [
+            0xe3, 0xf2, 0x29, 0xba, 0x72, 0x7b, 0xe1, 0x7b, 0x8d, 0x12, 0x26, 0x20, 0x55, 0x7c,
+            0xd4, 0x53, 0xc2, 0xaa, 0xb2, 0x1d, 0x07, 0xc3, 0xd4, 0x95, 0x32, 0x9b, 0x52, 0xd4,
+            0xe6, 0x1e, 0xdb, 0x5a,
+        ];
+        assert_eq!(prf_sha256(&secret, b"test label", &seed, 32), expected);
+    }
+
+    #[test]
+    fn rfc4279_psk_premaster_layout_vector() {
+        let psk = [0xaa, 0xbb, 0xcc, 0xdd];
+        let expected = [
+            0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xaa, 0xbb, 0xcc, 0xdd,
+        ];
+        assert_eq!(build_psk_premaster(&psk), expected);
+    }
+
+    #[test]
     fn loopback_tls_psk_handshake_and_image_decrypt() {
         let (mut session, mut client) = run_loopback_handshake(DEFAULT_PSK, DEFAULT_PSK).unwrap();
         assert_eq!(session.cipher_info(), "TLSv1.2 / PSK-AES128-CBC-SHA256");
 
         let sample_image: Vec<u8> = (0..14256).map(|i| (i % 251) as u8).collect();
-        // Split across 2 TLS records like a real Goodix MCU
         let mut records = client.encrypt_app_data(&sample_image[..8192]);
         records.extend_from_slice(&client.encrypt_app_data(&sample_image[8192..]));
 
@@ -798,11 +988,62 @@ mod tests {
     }
 
     #[test]
-    fn decrypt_record_rejects_tampered_ciphertext() {
+    fn cbc_padding_and_mac_failures_return_indistinguishable_error_and_preserve_seq() {
         let (mut session, mut client) = run_loopback_handshake(DEFAULT_PSK, DEFAULT_PSK).unwrap();
-        let mut rec = client.encrypt_app_data(b"goodix frame payload");
-        let last = rec.len() - 1;
-        rec[last] ^= 0x01;
-        assert!(session.decrypt_record(&rec).is_err());
+        let valid_rec = client.encrypt_app_data(b"goodix frame payload");
+
+        // Tamper last byte (breaks CBC padding)
+        let mut bad_pad = valid_rec.clone();
+        let last = bad_pad.len() - 1;
+        bad_pad[last] ^= 0x01;
+        assert!(matches!(
+            session.decrypt_record(&bad_pad),
+            Err(TlsError::RecordAuthFailed)
+        ));
+
+        // Tamper earlier ciphertext byte (breaks plaintext/MAC while keeping seq unchanged)
+        let mut bad_mac = valid_rec.clone();
+        bad_mac[25] ^= 0x80;
+        assert!(matches!(
+            session.decrypt_record(&bad_mac),
+            Err(TlsError::RecordAuthFailed)
+        ));
+
+        // Sequence number must NOT have advanced on failed records, so valid_rec still succeeds
+        assert_eq!(
+            session.decrypt_record(&valid_rec).unwrap(),
+            b"goodix frame payload"
+        );
+
+        // Replaying the same record must fail (sequence number advanced)
+        assert!(matches!(
+            session.decrypt_record(&valid_rec),
+            Err(TlsError::RecordAuthFailed)
+        ));
+    }
+
+    #[test]
+    fn rejects_bad_record_version_oversized_and_out_of_order_handshake() {
+        // Bad record version (TLS 1.1 = 0x0302)
+        let mut bad_ver = vec![RECORD_HANDSHAKE, 0x03, 0x02, 0x00, 0x04, 1, 2, 3, 4];
+        assert!(take_tls_record(&mut bad_ver, false).is_err());
+
+        // Oversized record length (> MAX_TLS_RECORD_LEN)
+        let oversized_len = ((MAX_TLS_RECORD_LEN + 1) as u16).to_be_bytes();
+        let mut oversized = vec![
+            RECORD_APPLICATION_DATA,
+            0x03,
+            0x03,
+            oversized_len[0],
+            oversized_len[1],
+        ];
+        assert!(take_tls_record(&mut oversized, false).is_err());
+
+        // Out-of-order ChangeCipherSpec before ClientHello
+        let mut hs = ServerHandshake::new(DEFAULT_PSK).unwrap();
+        assert!(hs.handle_change_cipher_spec(&[0x01]).is_err());
+
+        // Trailing bytes in handshake message
+        assert!(parse_handshake_msg(&[HS_SERVER_HELLO_DONE, 0, 0, 0, 0xff]).is_err());
     }
 }

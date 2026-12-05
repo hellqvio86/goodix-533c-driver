@@ -27,7 +27,10 @@ def main() -> None:
     lmb = fp_root / "libfprint" / "meson.build"
     ltxt = lmb.read_text(encoding="utf-8")
     if "'goodix533c'" not in ltxt:
-        assert "'goodixmoc' : files(" in ltxt, "Expected \"'goodixmoc' : files(\" in libfprint/meson.build"
+        if "'goodixmoc' : files(" not in ltxt or "deps = [" not in ltxt:
+            raise SystemExit(
+                "Unsupported libfprint/meson.build layout: expected \"'goodixmoc' : files(\" and \"deps = [\"."
+            )
         ltxt = ltxt.replace(
             "'goodixmoc' : files(",
             "'goodix533c' : files('drivers/goodix533c.c'),\n    'goodixmoc' : files(",
@@ -35,7 +38,7 @@ def main() -> None:
         )
         ltxt = ltxt.replace(
             "deps = [",
-            "goodix533c_dep = cc.find_library('goodix_533c', dirs: ['/usr/lib64'])\ndeps = [\n    goodix533c_dep,",
+            "goodix533c_dep = cc.find_library('goodix_533c', required: true)\ndeps = [\n    goodix533c_dep,",
             1,
         )
         lmb.write_text(ltxt, encoding="utf-8")

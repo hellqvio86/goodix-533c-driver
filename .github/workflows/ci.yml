@@ -36,10 +36,49 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run unit tests
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
       - name: Build release binary and cdylib
-        run: cargo build --release
+        run: cargo build --release --locked
+
+      - name: Verify C header compiles and links against libgoodix_533c.so
+        run: |
+          cat <<'EOF' > /tmp/c_smoke.c
+          #include "goodix_533c.h"
+          #include <assert.h>
+          int main(void) {
+              assert(goodix_533c_width() == 108);
+              assert(goodix_533c_height() == 88);
+              assert(goodix_533c_open_ex(NULL) == GOODIX_533C_ERR_INVALID_ARG);
+              assert(goodix_533c_last_error_code() == GOODIX_533C_ERR_INVALID_ARG);
+              goodix_533c_close(NULL);
+              return 0;
+          }
+          EOF
+          gcc -Wall -Wextra -Werror -Iinclude /tmp/c_smoke.c -Ltarget/release -lgoodix_533c -Wl,-rpath,'$ORIGIN' -o /tmp/c_smoke
+          LD_LIBRARY_PATH=target/release /tmp/c_smoke
+
+      - name: Verify zero OpenSSL dynamic linkage
+        run: |
+          if ldd target/release/goodix-533c-driver target/release/libgoodix_533c.so | grep -iE "libssl|libcrypto"; then
+            echo "Error: unexpected OpenSSL linkage detected!"
+            exit 1
+          fi
+
+  msrv:
+    name: MSRV Check (Rust 1.88)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust 1.88 toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: "1.88.0"
+
+      - name: Check build on MSRV 1.88
+        run: cargo check --locked --all-targets
 
   package-rpm:
     name: Build RPM (Fedora Container)

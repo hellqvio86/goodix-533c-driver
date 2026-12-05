@@ -1,13 +1,14 @@
 ARG FEDORA_VERSION=45
+ARG LIBFPRINT_REF=v1.94.100
 FROM fedora:${FEDORA_VERSION} AS builder
 
 RUN dnf install -y \
         gcc \
+        gcc-c++ \
         git \
         meson \
         ninja-build \
         pkgconf-pkg-config \
-        openssl-devel \
         glib2-devel \
         libgusb-devel \
         pixman-devel \
@@ -18,8 +19,6 @@ RUN dnf install -y \
         rust \
         cargo \
     && dnf clean all
-
-RUN dnf install -y gcc-c++ && dnf clean all
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock README.md LICENSE ./
@@ -33,7 +32,8 @@ RUN cargo build --release --locked \
     && install -D -m 0644 include/goodix_533c.h /usr/include/goodix_533c.h \
     && ldconfig
 
-RUN git clone --depth 1 https://gitlab.freedesktop.org/libfprint/libfprint.git /tmp/libfprint \
+ARG LIBFPRINT_REF=v1.94.100
+RUN git clone --depth 1 --branch "${LIBFPRINT_REF}" https://gitlab.freedesktop.org/libfprint/libfprint.git /tmp/libfprint \
     && python3 /src/libfprint/patch-libfprint.py /src/libfprint/goodix533c.c /tmp/libfprint \
     && meson setup /tmp/libfprint/build /tmp/libfprint \
         -Ddoc=false \

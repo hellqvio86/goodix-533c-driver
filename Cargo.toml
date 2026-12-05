@@ -1,6 +1,6 @@
 [package]
 name = "goodix-533c-driver"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.88"
 description = "Open-source Rust driver for the Goodix 27c6:533c (53xc) fingerprint sensor"
@@ -19,6 +19,7 @@ hmac = "0.12"
 nusb = "0.2"
 sha2 = "0.10"
 subtle = "2.6"
+zeroize = { version = "1.8", features = ["derive"] }
 
 [package.metadata.deb]
 maintainer = "Olof Hellqvist <olof.hellqvist@gmail.com>"
@@ -63,5 +64,4 @@ fi
 """
 
 [package.metadata.generate-rpm.requires]
-openssl-libs = "*"
 systemd-udev = "*"

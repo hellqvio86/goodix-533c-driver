@@ -26,18 +26,26 @@ pub const GOODIX_533C_ERR_PANIC: i32 = -99;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static LAST_ERROR_CODE: RefCell<i32> = const { RefCell::new(GOODIX_533C_OK) };
 }
 
-fn set_last_error(msg: impl AsRef<str>) {
+fn set_last_error_with_code(code: i32, msg: impl AsRef<str>) {
     let sanitized = msg.as_ref().replace('\0', " ");
     let cstr = CString::new(sanitized).unwrap_or_default();
     LAST_ERROR.with(|slot| {
         *slot.borrow_mut() = cstr;
     });
+    LAST_ERROR_CODE.with(|slot| {
+        *slot.borrow_mut() = code;
+    });
+}
+
+fn set_last_error(msg: impl AsRef<str>) {
+    set_last_error_with_code(GOODIX_533C_ERR_CAPTURE, msg);
 }
 
 fn clear_last_error() {
-    set_last_error("");
+    set_last_error_with_code(GOODIX_533C_OK, "");
 }
 
 /// Opaque handle to an initialized Goodix `27c6:533c` sensor session.
@@ -99,6 +107,13 @@ pub extern "C" fn goodix_533c_last_error() -> *const c_char {
     LAST_ERROR.with(|slot| slot.borrow().as_ptr())
 }
 
+/// Return the thread-local `Goodix533cStatus` code from the most recent `goodix_533c_*` call
+/// on the calling thread (`GOODIX_533C_OK` if the last call succeeded).
+#[no_mangle]
+pub extern "C" fn goodix_533c_last_error_code() -> i32 {
+    LAST_ERROR_CODE.with(|slot| *slot.borrow())
+}
+
 /// Return sensor image width in pixels (108).
 #[no_mangle]
 pub extern "C" fn goodix_533c_width() -> u32 {
@@ -111,40 +126,96 @@ pub extern "C" fn goodix_533c_height() -> u32 {
     SENSOR_HEIGHT as u32
 }
 
-/// Open, verify PSK, calibrate, and establish a TLS-PSK session with the first Goodix 53xc sensor.
-/// Returns `NULL` on failure; call `goodix_533c_last_error()` for details.
+/// Open, verify PSK, calibrate, and establish a TLS-PSK session with the first Goodix `27c6:533c`
+/// sensor, writing the opaque handle into `*out_handle` and returning a `Goodix533cStatus` code.
+///
+/// # Safety
+/// `out_handle` must be a valid, non-null, properly aligned pointer to a `Goodix533cHandle *`.
 #[no_mangle]
-pub extern "C" fn goodix_533c_open() -> *mut Goodix533cHandle {
+pub unsafe extern "C" fn goodix_533c_open_ex(out_handle: *mut *mut Goodix533cHandle) -> i32 {
     clear_last_error();
+    if out_handle.is_null() {
+        set_last_error_with_code(
+            GOODIX_533C_ERR_INVALID_ARG,
+            "invalid argument: null out_handle pointer",
+        );
+        return GOODIX_533C_ERR_INVALID_ARG;
+    }
+    unsafe { *out_handle = ptr::null_mut() };
     match catch_unwind(|| open_with_usb(GoodixUsb::open_first())) {
-        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
-        Ok(Err((_code, msg))) => {
-            set_last_error(msg);
-            ptr::null_mut()
+        Ok(Ok(handle)) => {
+            unsafe { *out_handle = Box::into_raw(Box::new(handle)) };
+            GOODIX_533C_OK
+        }
+        Ok(Err((code, msg))) => {
+            set_last_error_with_code(code, msg);
+            code
         }
         Err(_) => {
-            set_last_error("internal panic in goodix_533c_open");
-            ptr::null_mut()
+            set_last_error_with_code(
+                GOODIX_533C_ERR_PANIC,
+                "internal panic in goodix_533c_open_ex",
+            );
+            GOODIX_533C_ERR_PANIC
         }
     }
 }
 
-/// Open a specific Goodix 53xc sensor by USB bus number and device address.
-/// Returns `NULL` on failure; call `goodix_533c_last_error()` for details.
+/// Open a specific Goodix `27c6:533c` sensor by USB bus number and device address, writing the
+/// opaque handle into `*out_handle` and returning a `Goodix533cStatus` code.
+///
+/// # Safety
+/// `out_handle` must be a valid, non-null, properly aligned pointer to a `Goodix533cHandle *`.
 #[no_mangle]
-pub extern "C" fn goodix_533c_open_bus_addr(bus: u8, addr: u8) -> *mut Goodix533cHandle {
+pub unsafe extern "C" fn goodix_533c_open_bus_addr_ex(
+    bus: u8,
+    addr: u8,
+    out_handle: *mut *mut Goodix533cHandle,
+) -> i32 {
     clear_last_error();
+    if out_handle.is_null() {
+        set_last_error_with_code(
+            GOODIX_533C_ERR_INVALID_ARG,
+            "invalid argument: null out_handle pointer",
+        );
+        return GOODIX_533C_ERR_INVALID_ARG;
+    }
+    unsafe { *out_handle = ptr::null_mut() };
     match catch_unwind(|| open_with_usb(GoodixUsb::open_bus_addr(bus, addr))) {
-        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
-        Ok(Err((_code, msg))) => {
-            set_last_error(msg);
-            ptr::null_mut()
+        Ok(Ok(handle)) => {
+            unsafe { *out_handle = Box::into_raw(Box::new(handle)) };
+            GOODIX_533C_OK
+        }
+        Ok(Err((code, msg))) => {
+            set_last_error_with_code(code, msg);
+            code
         }
         Err(_) => {
-            set_last_error("internal panic in goodix_533c_open_bus_addr");
-            ptr::null_mut()
+            set_last_error_with_code(
+                GOODIX_533C_ERR_PANIC,
+                "internal panic in goodix_533c_open_bus_addr_ex",
+            );
+            GOODIX_533C_ERR_PANIC
         }
     }
+}
+
+/// Open, verify PSK, calibrate, and establish a TLS-PSK session with the first Goodix `27c6:533c`.
+/// Returns `NULL` on failure; call `goodix_533c_last_error_code()` / `goodix_533c_last_error()`.
+#[no_mangle]
+pub extern "C" fn goodix_533c_open() -> *mut Goodix533cHandle {
+    let mut handle = ptr::null_mut();
+    let _ = unsafe { goodix_533c_open_ex(&mut handle) };
+    handle
+}
+
+/// Open a specific Goodix `27c6:533c` sensor by USB bus number and device address.
+/// Returns `NULL` on failure; call `goodix_533c_last_error_code()` / `goodix_533c_last_error()`.
+#[no_mangle]
+pub extern "C" fn goodix_533c_open_bus_addr(bus: u8, addr: u8) -> *mut Goodix533cHandle {
+    let mut handle = ptr::null_mut();
+    let _ = unsafe { goodix_533c_open_bus_addr_ex(bus, addr, &mut handle) };
+    handle
 }
 
 /// Copy the NUL-terminated firmware version string into `out_buf` (up to `out_len` bytes).
@@ -161,7 +232,10 @@ pub unsafe extern "C" fn goodix_533c_firmware_version(
 ) -> i32 {
     clear_last_error();
     if handle.is_null() || out_buf.is_null() || out_len == 0 {
-        set_last_error("invalid argument: null pointer or zero buffer length");
+        set_last_error_with_code(
+            GOODIX_533C_ERR_INVALID_ARG,
+            "invalid argument: null pointer or zero buffer length",
+        );
         return GOODIX_533C_ERR_INVALID_ARG;
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
@@ -198,7 +272,10 @@ pub unsafe extern "C" fn goodix_533c_capture(
 ) -> i32 {
     clear_last_error();
     if handle.is_null() || out_buf.is_null() || out_len < SENSOR_PIXELS {
-        set_last_error("invalid argument: null pointer or buffer smaller than 9504 bytes");
+        set_last_error_with_code(
+            GOODIX_533C_ERR_INVALID_ARG,
+            "invalid argument: null pointer or buffer smaller than 9504 bytes",
+        );
         return GOODIX_533C_ERR_INVALID_ARG;
     }
 
@@ -381,9 +458,22 @@ mod tests {
         let mut fw_buf = [0 as c_char; 32];
         unsafe {
             assert_eq!(
+                goodix_533c_open_ex(ptr::null_mut()),
+                GOODIX_533C_ERR_INVALID_ARG
+            );
+            assert_eq!(goodix_533c_last_error_code(), GOODIX_533C_ERR_INVALID_ARG);
+
+            assert_eq!(
+                goodix_533c_open_bus_addr_ex(1, 3, ptr::null_mut()),
+                GOODIX_533C_ERR_INVALID_ARG
+            );
+            assert_eq!(goodix_533c_last_error_code(), GOODIX_533C_ERR_INVALID_ARG);
+
+            assert_eq!(
                 goodix_533c_capture(ptr::null_mut(), 100, small.as_mut_ptr(), SENSOR_PIXELS),
                 GOODIX_533C_ERR_INVALID_ARG
             );
+            assert_eq!(goodix_533c_last_error_code(), GOODIX_533C_ERR_INVALID_ARG);
             let msg = CStr::from_ptr(goodix_533c_last_error()).to_str().unwrap();
             assert!(msg.contains("invalid argument"));
 

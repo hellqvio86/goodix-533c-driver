@@ -56,6 +56,10 @@ libfprint-debian:
 		-f packaging/Dockerfile.libfprint-debian .
 
 install-libfprint-fedora: libfprint-fedora
+	@if [ ! -f /etc/fedora-release ] || [ "$$(uname -m)" != "x86_64" ]; then \
+		echo "Error: install-libfprint-fedora is intended for x86_64 Fedora hosts only." >&2; \
+		exit 1; \
+	fi
 	@if [ ! -f /var/tmp/libfprint-2.so.2.0.0.fedora-bak ] && [ -f /usr/lib64/libfprint-2.so.2.0.0 ]; then \
 		sudo cp -a /usr/lib64/libfprint-2.so.2.0.0 /var/tmp/libfprint-2.so.2.0.0.fedora-bak; \
 	fi

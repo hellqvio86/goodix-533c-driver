@@ -16,9 +16,10 @@ RUN cargo build --release --locked
 
 RUN VERSION="$(grep -m1 '^version =' Cargo.toml | cut -d '"' -f 2)" \
     && ARCH="$(dpkg --print-architecture)" \
+    && MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH)" \
     && PKG_ROOT="/tmp/pkg" \
     && install -D -m 0755 target/release/goodix-533c-driver "${PKG_ROOT}/usr/bin/goodix-533c-driver" \
-    && install -D -m 0755 target/release/libgoodix_533c.so "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/libgoodix_533c.so" \
+    && install -D -m 0755 target/release/libgoodix_533c.so "${PKG_ROOT}/usr/lib/${MULTIARCH}/libgoodix_533c.so" \
     && install -D -m 0644 include/goodix_533c.h "${PKG_ROOT}/usr/include/goodix_533c.h" \
     && install -D -m 0644 udev/60-goodix-533c.rules "${PKG_ROOT}/usr/lib/udev/rules.d/60-goodix-533c.rules" \
     && install -D -m 0644 README.md "${PKG_ROOT}/usr/share/doc/goodix-533c-driver/README.md" \

@@ -1,14 +1,15 @@
 //! Pure-Rust USB bulk transport for Goodix 53xc sensors over `nusb` 0.2.
 
 use std::cell::RefCell;
+use std::error::Error;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nusb::transfer::{Buffer, Bulk, In, Out, TransferError};
 use nusb::{Device, Endpoint, Interface, MaybeFuture};
 
 use crate::protocol::{
-    self, Ack, McuMessage, ProtocolError, CMD_ACK, CMD_FIRMWARE_VERSION, CMD_MCU_GET_IMAGE,
+    self, Ack, McuMessage, PackStream, ProtocolError, CMD_FIRMWARE_VERSION, CMD_MCU_GET_IMAGE,
     CMD_MCU_SWITCH_TO_FDT_DOWN, CMD_MCU_SWITCH_TO_FDT_MODE, CMD_MCU_SWITCH_TO_FDT_UP,
     CMD_MCU_SWITCH_TO_SLEEP_MODE, CMD_NOP, CMD_PRESET_PSK_READ_R, CMD_QUERY_MCU_STATE,
     CMD_READ_OTP, CMD_READ_SENSOR_REGISTER, CMD_RESET, CMD_UPLOAD_CONFIG_MCU,
@@ -26,6 +27,10 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 pub enum UsbError {
     NotFound,
     Timeout,
+    Cancelled,
+    Stall,
+    Disconnected,
+    ShortWrite { expected: usize, actual: usize },
     Open(nusb::Error),
     Transfer(TransferError),
     Protocol(ProtocolError),
@@ -34,8 +39,17 @@ pub enum UsbError {
 impl fmt::Display for UsbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound => write!(f, "no supported Goodix 53xc USB device found"),
+            Self::NotFound => write!(f, "no supported Goodix 533c USB device found"),
             Self::Timeout => write!(f, "USB transfer timed out"),
+            Self::Cancelled => write!(f, "USB transfer was cancelled"),
+            Self::Stall => write!(f, "USB endpoint stalled"),
+            Self::Disconnected => write!(f, "USB device was disconnected"),
+            Self::ShortWrite { expected, actual } => {
+                write!(
+                    f,
+                    "USB short write: expected {expected} bytes, wrote {actual}"
+                )
+            }
             Self::Open(err) => write!(f, "USB open/claim error: {err}"),
             Self::Transfer(err) => write!(f, "USB bulk transfer error: {err}"),
             Self::Protocol(err) => write!(f, "Goodix protocol error: {err}"),
@@ -43,7 +57,16 @@ impl fmt::Display for UsbError {
     }
 }
 
-impl std::error::Error for UsbError {}
+impl Error for UsbError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Open(err) => Some(err),
+            Self::Transfer(err) => Some(err),
+            Self::Protocol(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 impl From<nusb::Error> for UsbError {
     fn from(value: nusb::Error) -> Self {
@@ -54,7 +77,9 @@ impl From<nusb::Error> for UsbError {
 impl From<TransferError> for UsbError {
     fn from(value: TransferError) -> Self {
         match value {
-            TransferError::Cancelled => Self::Timeout,
+            TransferError::Stall => Self::Stall,
+            TransferError::Disconnected => Self::Disconnected,
+            TransferError::Cancelled => Self::Cancelled,
             other => Self::Transfer(other),
         }
     }
@@ -88,6 +113,7 @@ pub struct GoodixUsb {
     _interface: Interface,
     ep_out: RefCell<Endpoint<Bulk, Out>>,
     ep_in: RefCell<Endpoint<Bulk, In>>,
+    rx_stream: RefCell<PackStream>,
 }
 
 impl GoodixUsb {
@@ -115,6 +141,9 @@ impl GoodixUsb {
     }
 
     fn open_device_info(info: nusb::DeviceInfo) -> Result<Self, UsbError> {
+        if info.vendor_id() != GOODIX_VID || !SUPPORTED_PIDS.contains(&info.product_id()) {
+            return Err(UsbError::NotFound);
+        }
         let device = info.open().wait()?;
         let interface = device.claim_interface(INTERFACE_NUMBER).wait()?;
         let ep_out = interface.endpoint::<Bulk, Out>(EP_OUT)?;
@@ -124,17 +153,19 @@ impl GoodixUsb {
             _interface: interface,
             ep_out: RefCell::new(ep_out),
             ep_in: RefCell::new(ep_in),
+            rx_stream: RefCell::new(PackStream::new()),
         };
         usb.empty_buffer();
         Ok(usb)
     }
 
-    /// Drain any stale buffered replies from EP 3 IN.
+    /// Destructively clear buffered receive bytes and drain stale EP 3 IN transfers.
     pub fn empty_buffer(&self) {
+        self.rx_stream.borrow_mut().clear();
         while self.read_raw_timeout(Duration::from_millis(100)).is_ok() {}
     }
 
-    /// Write raw bytes in 64-byte bulk OUT transfers.
+    /// Write raw bytes in 64-byte bulk OUT transfers and verify full write length.
     pub fn write_raw(&self, data: &[u8]) -> Result<(), UsbError> {
         let mut ep = self.ep_out.borrow_mut();
         for chunk in data.chunks(USB_CHUNK_SIZE) {
@@ -143,8 +174,18 @@ impl GoodixUsb {
             if buf.len() < USB_CHUNK_SIZE {
                 buf.resize(USB_CHUNK_SIZE, 0);
             }
-            ep.transfer_blocking(Buffer::from(buf), DEFAULT_TIMEOUT)
-                .into_result()?;
+            let expected = buf.len();
+            let completion = ep.transfer_blocking(Buffer::from(buf), DEFAULT_TIMEOUT);
+            let actual = completion.actual_len;
+            match completion.status {
+                Ok(()) => {
+                    if actual != expected {
+                        return Err(UsbError::ShortWrite { expected, actual });
+                    }
+                }
+                Err(TransferError::Cancelled) => return Err(UsbError::Timeout),
+                Err(other) => return Err(UsbError::from(other)),
+            }
         }
         Ok(())
     }
@@ -153,8 +194,20 @@ impl GoodixUsb {
     pub fn read_raw_timeout(&self, timeout: Duration) -> Result<Vec<u8>, UsbError> {
         let mut ep = self.ep_in.borrow_mut();
         let buf = ep.allocate(READ_BUFFER_SIZE);
-        let completed = ep.transfer_blocking(buf, timeout).into_result()?;
-        Ok(completed.into_vec())
+        let started = Instant::now();
+        let completion = ep.transfer_blocking(buf, timeout);
+        match completion.into_result() {
+            Ok(completed) => Ok(completed.into_vec()),
+            Err(TransferError::Cancelled) => {
+                // nusb reports transfer_blocking timeouts as TransferError::Cancelled.
+                if started.elapsed() >= timeout.saturating_sub(Duration::from_millis(10)) {
+                    Err(UsbError::Timeout)
+                } else {
+                    Err(UsbError::Cancelled)
+                }
+            }
+            Err(other) => Err(UsbError::from(other)),
+        }
     }
 
     /// Read one bulk IN transfer with default timeout.
@@ -162,21 +215,25 @@ impl GoodixUsb {
         self.read_raw_timeout(DEFAULT_TIMEOUT)
     }
 
-    /// Read and decode one raw outer MessagePack (for MCU or TLS frames).
+    /// Read and decode one raw outer MessagePack (for MCU or TLS frames) using the
+    /// persistent receive stream buffer and a single absolute deadline.
     pub fn read_pack_timeout(&self, timeout: Duration) -> Result<protocol::MessagePack, UsbError> {
-        let mut buf = self.read_raw_timeout(timeout)?;
-        if buf.len() < 4 {
-            return Err(ProtocolError::Truncated {
-                expected: 4,
-                actual: buf.len(),
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(pack) = self.rx_stream.borrow_mut().try_take_pack()? {
+                return Ok(pack);
             }
-            .into());
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(UsbError::Timeout);
+            };
+            if remaining.is_zero() {
+                return Err(UsbError::Timeout);
+            }
+            let chunk = self.read_raw_timeout(remaining)?;
+            if !chunk.is_empty() {
+                self.rx_stream.borrow_mut().push(&chunk);
+            }
         }
-        let expected_total = 4 + u16::from_le_bytes([buf[1], buf[2]]) as usize;
-        while buf.len() < expected_total {
-            buf.extend_from_slice(&self.read_raw_timeout(timeout)?);
-        }
-        Ok(protocol::decode_message_pack(&buf)?)
     }
 
     /// Read and decode one MCU message pack.
@@ -203,21 +260,7 @@ impl GoodixUsb {
         self.write_raw(&packet)?;
 
         let ack_msg = self.read_mcu_message(true)?;
-        if ack_msg.command != CMD_ACK {
-            return Err(ProtocolError::UnexpectedCommand {
-                expected: CMD_ACK,
-                actual: ack_msg.command,
-            }
-            .into());
-        }
-        let ack = protocol::decode_ack(&ack_msg.payload)?;
-        if ack.command != command {
-            return Err(ProtocolError::UnexpectedCommand {
-                expected: command,
-                actual: ack.command,
-            }
-            .into());
-        }
+        let ack = protocol::verify_ack_message(&ack_msg, command)?;
 
         if expect_data || ack.has_data {
             let reply = self.read_mcu_message(true)?;
@@ -231,16 +274,15 @@ impl GoodixUsb {
     pub fn nop(&self) -> Result<(), UsbError> {
         let packet = protocol::encode_mcu_usb_packet(CMD_NOP, &[0x00, 0x00, 0x00, 0x00], false)?;
         self.write_raw(&packet)?;
-        let _ = self.read_raw_timeout(Duration::from_millis(100));
+        let _ = self.read_pack_timeout(Duration::from_millis(100));
         Ok(())
     }
 
     /// Read-only firmware version query (`0xa8`).
     pub fn firmware_version(&self) -> Result<String, UsbError> {
         let (_, reply) = self.send_command(CMD_FIRMWARE_VERSION, &[0x00, 0x00], true)?;
-        let msg = reply.ok_or(ProtocolError::Truncated {
-            expected: 1,
-            actual: 0,
+        let msg = reply.ok_or(ProtocolError::MissingReply {
+            command: CMD_FIRMWARE_VERSION,
         })?;
         let trimmed = msg
             .payload
@@ -255,7 +297,9 @@ impl GoodixUsb {
     pub fn reset_sensor(&self, sleep_time: u8) -> Result<(bool, Option<u16>), UsbError> {
         let flags = 0x01 | (0x01 << 2);
         let (_, reply) = self.send_command(CMD_RESET, &[flags, sleep_time], true)?;
-        let payload = reply.map(|m| m.payload).unwrap_or_default();
+        let payload = reply
+            .ok_or(ProtocolError::MissingReply { command: CMD_RESET })?
+            .payload;
         if payload.is_empty() || payload[0] != 0x01 {
             return Ok((false, None));
         }
@@ -272,13 +316,21 @@ impl GoodixUsb {
         let [lo, hi] = address.to_le_bytes();
         let (_, reply) =
             self.send_command(CMD_READ_SENSOR_REGISTER, &[0x00, lo, hi, length], true)?;
-        Ok(reply.map(|m| m.payload).unwrap_or_default())
+        Ok(reply
+            .ok_or(ProtocolError::MissingReply {
+                command: CMD_READ_SENSOR_REGISTER,
+            })?
+            .payload)
     }
 
     /// Read sensor OTP calibration data (`0xa6`).
     pub fn read_otp(&self) -> Result<Vec<u8>, UsbError> {
         let (_, reply) = self.send_command(CMD_READ_OTP, &[0x00, 0x00], true)?;
-        Ok(reply.map(|m| m.payload).unwrap_or_default())
+        Ok(reply
+            .ok_or(ProtocolError::MissingReply {
+                command: CMD_READ_OTP,
+            })?
+            .payload)
     }
 
     /// Read-only MCU state query (`0xae`).
@@ -302,20 +354,32 @@ impl GoodixUsb {
         payload.extend_from_slice(&flags.to_le_bytes());
         payload.extend_from_slice(&0u32.to_le_bytes());
         let (_, reply) = self.send_command(CMD_PRESET_PSK_READ_R, &payload, true)?;
-        Ok(reply.map(|m| m.payload).unwrap_or_default())
+        Ok(reply
+            .ok_or(ProtocolError::MissingReply {
+                command: CMD_PRESET_PSK_READ_R,
+            })?
+            .payload)
     }
 
     /// Upload 256-byte GF5288 sensor configuration to MCU (`0x90`).
     pub fn upload_config_mcu(&self, config: &[u8]) -> Result<bool, UsbError> {
         let (_, reply) = self.send_command(CMD_UPLOAD_CONFIG_MCU, config, true)?;
-        let payload = reply.map(|m| m.payload).unwrap_or_default();
+        let payload = reply
+            .ok_or(ProtocolError::MissingReply {
+                command: CMD_UPLOAD_CONFIG_MCU,
+            })?
+            .payload;
         Ok(payload.first().copied() == Some(0x01))
     }
 
     /// Execute manual FDT operation (`0x36`).
     pub fn fdt_manual(&self, payload: &[u8]) -> Result<Vec<u8>, UsbError> {
         let (_, reply) = self.send_command(CMD_MCU_SWITCH_TO_FDT_MODE, payload, true)?;
-        Ok(reply.map(|m| m.payload).unwrap_or_default())
+        Ok(reply
+            .ok_or(ProtocolError::MissingReply {
+                command: CMD_MCU_SWITCH_TO_FDT_MODE,
+            })?
+            .payload)
     }
 
     /// Arm finger-down detection (`0x32`) and verify ACK without blocking on the event.
@@ -323,14 +387,7 @@ impl GoodixUsb {
         let packet = protocol::encode_mcu_usb_packet(CMD_MCU_SWITCH_TO_FDT_DOWN, payload, true)?;
         self.write_raw(&packet)?;
         let ack_msg = self.read_mcu_message(true)?;
-        let ack = protocol::decode_ack(&ack_msg.payload)?;
-        if ack.command != CMD_MCU_SWITCH_TO_FDT_DOWN {
-            return Err(ProtocolError::UnexpectedCommand {
-                expected: CMD_MCU_SWITCH_TO_FDT_DOWN,
-                actual: ack.command,
-            }
-            .into());
-        }
+        protocol::verify_ack_message(&ack_msg, CMD_MCU_SWITCH_TO_FDT_DOWN)?;
         Ok(())
     }
 
@@ -339,14 +396,7 @@ impl GoodixUsb {
         let packet = protocol::encode_mcu_usb_packet(CMD_MCU_SWITCH_TO_FDT_UP, payload, true)?;
         self.write_raw(&packet)?;
         let ack_msg = self.read_mcu_message(true)?;
-        let ack = protocol::decode_ack(&ack_msg.payload)?;
-        if ack.command != CMD_MCU_SWITCH_TO_FDT_UP {
-            return Err(ProtocolError::UnexpectedCommand {
-                expected: CMD_MCU_SWITCH_TO_FDT_UP,
-                actual: ack.command,
-            }
-            .into());
-        }
+        protocol::verify_ack_message(&ack_msg, CMD_MCU_SWITCH_TO_FDT_UP)?;
         Ok(())
     }
 
@@ -382,14 +432,7 @@ impl GoodixUsb {
             protocol::encode_mcu_usb_packet(CMD_MCU_SWITCH_TO_SLEEP_MODE, &[0x01, 0x00], true)?;
         self.write_raw(&packet)?;
         let ack_msg = self.read_mcu_message(true)?;
-        let ack = protocol::decode_ack(&ack_msg.payload)?;
-        if ack.command != CMD_MCU_SWITCH_TO_SLEEP_MODE {
-            return Err(ProtocolError::UnexpectedCommand {
-                expected: CMD_MCU_SWITCH_TO_SLEEP_MODE,
-                actual: ack.command,
-            }
-            .into());
-        }
+        protocol::verify_ack_message(&ack_msg, CMD_MCU_SWITCH_TO_SLEEP_MODE)?;
         Ok(())
     }
 
@@ -398,14 +441,7 @@ impl GoodixUsb {
         let packet = protocol::encode_mcu_usb_packet(CMD_MCU_GET_IMAGE, request, true)?;
         self.write_raw(&packet)?;
         let ack_msg = self.read_mcu_message(true)?;
-        let ack = protocol::decode_ack(&ack_msg.payload)?;
-        if ack.command != CMD_MCU_GET_IMAGE {
-            return Err(ProtocolError::UnexpectedCommand {
-                expected: CMD_MCU_GET_IMAGE,
-                actual: ack.command,
-            }
-            .into());
-        }
+        protocol::verify_ack_message(&ack_msg, CMD_MCU_GET_IMAGE)?;
         let pack = self.read_pack_timeout(Duration::from_secs(3))?;
         if pack.flags != FLAGS_TLS_DATA {
             return Err(ProtocolError::UnexpectedFlags {

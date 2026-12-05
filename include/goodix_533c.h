@@ -8,6 +8,31 @@
 extern "C" {
 #endif
 
+/*
+ * Goodix 27c6:533c C-ABI contract (libgoodix_533c.so)
+ *
+ * Ownership & lifetime:
+ *   - Goodix533cHandle is opaque, allocated exclusively by goodix_533c_open*(),
+ *     and MUST be freed exactly once with goodix_533c_close().
+ *   - Passing a freed, fabricated, or non-null invalid pointer is undefined behavior.
+ *     Null-pointer checks and catch_unwind protect against Rust panics and NULL inputs,
+ *     NOT arbitrary invalid pointers.
+ *
+ * Concurrency & aliasing:
+ *   - A Goodix533cHandle is NOT thread-safe for concurrent calls. Callers must serialize
+ *     all operations on a given handle (e.g. one dedicated worker thread at a time) and
+ *     only open one handle per physical USB device at a time.
+ *   - Output buffers passed to goodix_533c_firmware_version() and goodix_533c_capture()
+ *     must point to valid writable memory of at least out_len bytes and must not alias
+ *     the opaque handle.
+ *
+ * Diagnostics:
+ *   - goodix_533c_last_error() returns a pointer to a thread-local NUL-terminated string
+ *     valid only until the next goodix_533c_*() call on the same thread. Do not free it
+ *     and do not parse it as an API error code; use Goodix533cStatus /
+ *     goodix_533c_last_error_code() for programmatic handling.
+ */
+
 typedef struct Goodix533cHandle Goodix533cHandle;
 
 /* Status codes returned by goodix_533c_* functions. */
@@ -26,14 +51,28 @@ typedef enum Goodix533cStatus {
 /* Return thread-local NUL-terminated last error message ("" if none). */
 const char *goodix_533c_last_error(void);
 
+/* Return thread-local Goodix533cStatus code from the most recent call on this thread. */
+int32_t goodix_533c_last_error_code(void);
+
 uint32_t goodix_533c_width(void);
 uint32_t goodix_533c_height(void);
 
-/* Open, verify PSK, calibrate, and establish TLS-PSK with the first sensor.
- * Returns NULL on error; inspect goodix_533c_last_error(). */
+/* Open, verify PSK, calibrate, and establish TLS-PSK with the first verified sensor.
+ * Writes handle to *out_handle and returns GOODIX_533C_OK or a negative status code. */
+int32_t goodix_533c_open_ex(Goodix533cHandle **out_handle);
+
+/* Open a specific verified sensor by USB bus/address.
+ * Writes handle to *out_handle and returns GOODIX_533C_OK or a negative status code. */
+int32_t goodix_533c_open_bus_addr_ex(
+    uint8_t bus,
+    uint8_t addr,
+    Goodix533cHandle **out_handle
+);
+
+/* Convenience wrapper returning NULL on failure; inspect goodix_533c_last_error_code(). */
 Goodix533cHandle *goodix_533c_open(void);
 
-/* Open a specific Goodix 53xc sensor by USB bus number and device address. */
+/* Convenience wrapper returning NULL on failure; inspect goodix_533c_last_error_code(). */
 Goodix533cHandle *goodix_533c_open_bus_addr(uint8_t bus, uint8_t addr);
 
 /* Copy NUL-terminated firmware version string into out_buf. */
@@ -61,7 +100,7 @@ int32_t goodix_533c_wait_finger_up(
     uint32_t timeout_ms
 );
 
-/* Put sensor into sleep mode and free handle. */
+/* Disarm FDT if active, put sensor into sleep mode, and free handle (NULL is a no-op). */
 void goodix_533c_close(Goodix533cHandle *handle);
 
 #ifdef __cplusplus

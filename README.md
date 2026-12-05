@@ -15,7 +15,7 @@
 
 ## ✨ Features & Architecture
 
-- 🦀 **Pure-Rust USB & protocol core (`goodix_533c`)**: USB bulk transport (`nusb 0.2`), Goodix outer/inner MCU framing, pure-Rust TLS 1.2 PSK (`TLS_PSK_WITH_AES_128_CBC_SHA256` via RustCrypto — zero OpenSSL dependency!), GF5288 OTP calibration, stateful FDT down/up detection, 4×4 fixed-pattern grid removal, and 12-bit image capture.
+- 🦀 **Pure-Rust USB & protocol core (`goodix_533c`)**: USB bulk transport (`nusb 0.2`) with persistent receive framing, Goodix outer/inner MCU framing, pure-Rust TLS 1.2 PSK (`TLS_PSK_WITH_AES_128_CBC_SHA256` via RustCrypto with `zeroize` — zero OpenSSL dependency!), GF5288 OTP calibration, stateful FDT down/up detection, 4×4 sub-grid equalization + 17×17 local high-pass filter, and 12-bit image capture.
 - 🔌 **Hardened C-ABI shared library (`libgoodix_533c.so`)**: Exported via `src/ffi.rs` + `include/goodix_533c.h` with structured status codes, `goodix_533c_last_error()`, and `catch_unwind` FFI safety.
 - 🧩 **`libfprint` `FpImageDevice` driver (`libfprint/goodix533c.c`)**: Integrates cleanly with `fprintd`, KDE Plasma, GNOME, and PAM, with 2× bilinear upscaling (`216×176`) for NBIS `mindtct` minutiae matching.
 - 📦 **Automated Releases**: Every release publishes Fedora RPM, Debian/Ubuntu DEB, Fedora `libfprint` tarball, and `SHA256SUMS.txt` on [GitHub Releases](https://github.com/hellqvio86/goodix-533c-driver/releases).
@@ -23,11 +23,15 @@
 
 ---
 
-## 💻 Supported Hardware
+## 💻 Supported Hardware & Validation Matrix
 
-- **Verified USB ID**: `27c6:533c` (`Shenzhen Goodix Technology Co.,Ltd. FingerPrint`, `GF5288_GM168SEC_APP_13016`)
-- **Related IDs in the 53xc family**: `27c6:538c`, `27c6:530c`, `27c6:5840`
-- **Sensor silicon**: GF5288 (`108×88` native 12-bit packed grayscale, upscaled 2× to `216×176` for NBIS)
+Only **`27c6:533c`** (`GF5288_GM168SEC_APP_13016`) is enabled by default in enumeration, udev, and `libfprint`. Other Goodix 53xc PIDs (`538c`, `530c`, `5840`) are intentionally not enabled until independently validated on live hardware.
+
+| Target | Hardware / Revision | Status | Notes |
+| --- | --- | --- | --- |
+| **Fedora 45 (x86_64, KDE Plasma 6)** | Dell XPS 15 9500, `27c6:533c` (`GF5288_GM168SEC_APP_13016`), `libfprint v1.94.100` | ✅ **Verified** | Live `probe`, `info`, `tls-test`, `capture`, `fprintd-enroll`, `fprintd-verify`, KDE lock screen, and `sudo` PAM |
+| **Debian Bookworm (amd64)** | `libfprint v1.94.100` container build | 🔧 **Build-tested** | `.deb` and `libfprint` tarball built in CI; not yet validated on live Debian/Ubuntu hardware |
+| **Other Goodix 53xc PIDs** | `27c6:538c`, `530c`, `5840` | ⚠️ **Untested / Disabled** | Not enabled by default; requires hardware protocol/calibration verification |
 
 ---
 
@@ -76,8 +80,10 @@ sudo apt install ./goodix-533c-driver_*_amd64.deb
 
 ### 1. Prerequisites
 
+Zero C crypto or libusb development headers required — just Rust (1.88+) and `gcc` for linking:
+
 ```bash
-sudo dnf install -y gcc openssl-devel pkgconf-pkg-config
+sudo dnf install -y gcc
 rustup component add rustfmt clippy
 ```
 
