@@ -6,7 +6,6 @@ Summary:        Open-source Rust Linux driver for Goodix 27c6:533c (GF5288) fing
 License:        MIT
 URL:            https://github.com/hellqvio86/goodix-533c-driver
 
-Requires:       openssl-libs
 Requires:       systemd-udev
 
 %description
@@ -52,6 +51,9 @@ fi
 %{_licensedir}/%{name}/LICENSE
 
 %changelog
+* Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.3.0-1
+- Replace OpenSSL with pure-Rust TLS 1.2 PSK (TLS_PSK_WITH_AES_128_CBC_SHA256) using RustCrypto; zero libssl/openssl-devel dependency
+
 * Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.2.6-1
 - Bundle compiled goodix533c_fprintd.pp SELinux policy module in RPM (%post/%postun) and add Debian/Ubuntu libfprint container build to CI Releases
 

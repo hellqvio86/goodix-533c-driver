@@ -3,8 +3,6 @@ FROM rust:1-bookworm AS builder
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         dpkg-dev \
-        libssl-dev \
-        pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -27,7 +25,7 @@ RUN VERSION="$(grep -m1 '^version =' Cargo.toml | cut -d '"' -f 2)" \
     && install -D -m 0644 LICENSE "${PKG_ROOT}/usr/share/doc/goodix-533c-driver/copyright" \
     && install -D -m 0755 packaging/debian/postinst "${PKG_ROOT}/DEBIAN/postinst" \
     && install -D -m 0755 packaging/debian/postrm "${PKG_ROOT}/DEBIAN/postrm" \
-    && printf 'Package: goodix-533c-driver\nVersion: %s\nSection: utils\nPriority: optional\nArchitecture: %s\nDepends: libssl3, udev\nMaintainer: Olof Hellqvist <olof.hellqvist@gmail.com>\nHomepage: https://github.com/hellqvio86/goodix-533c-driver\nDescription: Open-source Rust Linux driver for Goodix 27c6:533c fingerprint sensors\n Open-source Rust CLI tool and C-ABI shared library (libgoodix_533c.so)\n for Goodix 27c6:533c (GF5288 / 53xc family) USB fingerprint sensors.\n' \
+    && printf 'Package: goodix-533c-driver\nVersion: %s\nSection: utils\nPriority: optional\nArchitecture: %s\nDepends: udev\nMaintainer: Olof Hellqvist <olof.hellqvist@gmail.com>\nHomepage: https://github.com/hellqvio86/goodix-533c-driver\nDescription: Open-source Rust Linux driver for Goodix 27c6:533c fingerprint sensors\n Open-source Rust CLI tool and C-ABI shared library (libgoodix_533c.so)\n for Goodix 27c6:533c (GF5288 / 53xc family) USB fingerprint sensors.\n' \
         "${VERSION}" "${ARCH}" > "${PKG_ROOT}/DEBIAN/control" \
     && mkdir -p /out \
     && dpkg-deb --root-owner-group --build "${PKG_ROOT}" "/out/goodix-533c-driver_${VERSION}_${ARCH}.deb"

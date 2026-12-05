@@ -15,7 +15,7 @@
 
 ## ✨ Features & Architecture
 
-- 🦀 **Pure-Rust USB & protocol core (`goodix_533c`)**: USB bulk transport (`nusb 0.2`), Goodix outer/inner MCU framing, in-process TLS 1.2 PSK (`openssl`), GF5288 OTP calibration, stateful FDT down/up detection, 4×4 fixed-pattern grid removal, and 12-bit image capture.
+- 🦀 **Pure-Rust USB & protocol core (`goodix_533c`)**: USB bulk transport (`nusb 0.2`), Goodix outer/inner MCU framing, pure-Rust TLS 1.2 PSK (`TLS_PSK_WITH_AES_128_CBC_SHA256` via RustCrypto — zero OpenSSL dependency!), GF5288 OTP calibration, stateful FDT down/up detection, 4×4 fixed-pattern grid removal, and 12-bit image capture.
 - 🔌 **Hardened C-ABI shared library (`libgoodix_533c.so`)**: Exported via `src/ffi.rs` + `include/goodix_533c.h` with structured status codes, `goodix_533c_last_error()`, and `catch_unwind` FFI safety.
 - 🧩 **`libfprint` `FpImageDevice` driver (`libfprint/goodix533c.c`)**: Integrates cleanly with `fprintd`, KDE Plasma, GNOME, and PAM, with 2× bilinear upscaling (`216×176`) for NBIS `mindtct` minutiae matching.
 - 📦 **Automated Releases**: Every release publishes Fedora RPM, Debian/Ubuntu DEB, Fedora `libfprint` tarball, and `SHA256SUMS.txt` on [GitHub Releases](https://github.com/hellqvio86/goodix-533c-driver/releases).

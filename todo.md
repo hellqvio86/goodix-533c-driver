@@ -132,9 +132,8 @@ Goal: reliable, repeatable finger images on real `27c6:533c` hardware.
   - Explicit stop / re-handshake after errors or sleep.
   - Timeouts on every USB/TLS exchange; no infinite waits.
   - Map OpenSSL / handshake failures to structured errors (no panics).
-- [ ] **D.3 Reduce OpenSSL surface (optional, later)**
-  - Evaluate a minimal TLS 1.2 PSK implementation or carefully scoped crate
-    that only supports the required cipher suite, once behaviour is locked.
+- [x] **D.3 Reduce OpenSSL surface (optional, later)**
+  - Replaced OpenSSL with pure-Rust `TLS_PSK_WITH_AES_128_CBC_SHA256` (RustCrypto `aes`/`cbc`/`hmac`/`sha2`/`getrandom`/`subtle`); zero `libssl` dependency.
 
 ---
 

@@ -3,8 +3,6 @@ FROM fedora:${FEDORA_VERSION} AS builder
 
 RUN dnf install -y \
         gcc \
-        openssl-devel \
-        pkgconf-pkg-config \
         rpm-build \
         checkpolicy \
         policycoreutils \
