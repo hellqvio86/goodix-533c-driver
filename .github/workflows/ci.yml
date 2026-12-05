@@ -237,6 +237,12 @@ jobs:
             echo "Release ${TAG} already exists; skipping."
             exit 0
           fi
-          gh release create "${TAG}" release-assets/* \
-            --title "goodix-533c-driver ${TAG}" \
-            --generate-notes
+          if python3 packaging/sync-changelog.py --release-notes "${VERSION}" > release-notes.md && [ -s release-notes.md ]; then
+            gh release create "${TAG}" release-assets/* \
+              --title "goodix-533c-driver ${TAG}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "goodix-533c-driver ${TAG}" \
+              --generate-notes
+          fi

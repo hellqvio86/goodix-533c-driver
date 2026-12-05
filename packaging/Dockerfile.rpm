@@ -26,7 +26,7 @@ RUN dnf install -y \
     && dnf clean all
 
 WORKDIR /src
-COPY Cargo.toml Cargo.lock README.md LICENSE ./
+COPY Cargo.toml Cargo.lock CHANGELOG.md README.md LICENSE ./
 COPY src ./src
 COPY include ./include
 COPY udev ./udev
@@ -60,6 +60,7 @@ RUN checkmodule -M -m -o packaging/selinux/goodix533c_fprintd.mod packaging/seli
     && semodule_package -o packaging/selinux/goodix533c_fprintd.pp -m packaging/selinux/goodix533c_fprintd.mod
 
 RUN VERSION="$(grep -m1 '^version =' Cargo.toml | cut -d '"' -f 2)" \
+    && python3 packaging/sync-changelog.py --rpm-spec packaging/goodix-533c-driver.spec \
     && mkdir -p /out /root/rpmbuild/RPMS \
     && rpmbuild -bb packaging/goodix-533c-driver.spec \
         --define "_pkg_version ${VERSION}" \

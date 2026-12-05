@@ -61,6 +61,6 @@ make install-libfprint-fedora   # Build & install locally on Fedora (backs up st
 
 When cutting a release:
 1. Bump `version` in `Cargo.toml`.
-2. Add a `%changelog` entry in `packaging/goodix-533c-driver.spec`.
+2. Add a `## [<version>] - YYYY-MM-DD` entry in `CHANGELOG.md` (this drives both the RPM `%changelog` and GitHub Release notes).
 3. Run `make check` (this also updates `Cargo.lock` for `--locked` container builds).
 4. Commit and push to `main` — `.github/workflows/ci.yml` automatically builds RPM, DEB, and the Fedora `libfprint` tarball and publishes a GitHub Release with `SHA256SUMS.txt`.
