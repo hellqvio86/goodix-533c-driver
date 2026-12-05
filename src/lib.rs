@@ -1,13 +1,14 @@
 //! Open-source Rust driver for Goodix 53xc USB fingerprint sensors (`27c6:533c`).
 
+pub mod protocol;
+pub mod usb;
+
 pub const GOODIX_VID: u16 = 0x27c6;
 
 /// Supported Goodix 53xc-family USB product IDs.
 pub const SUPPORTED_PIDS: &[u16] = &[
     0x533c, // Dell XPS 15 9500 / XPS 13 9300
-    0x538c,
-    0x530c,
-    0x5840,
+    0x538c, 0x530c, 0x5840,
 ];
 
 #[derive(Debug, Clone)]

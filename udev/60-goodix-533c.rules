@@ -1,0 +1,8 @@
+# Goodix 53xc fingerprint sensors (development udev rule)
+# Install to /etc/udev/rules.d/60-goodix-533c.rules and reload with:
+#   sudo udevadm control --reload-rules && sudo udevadm trigger -s usb -a idVendor=27c6
+
+SUBSYSTEM=="usb", ATTRS{idVendor}=="27c6", ATTRS{idProduct}=="533c", TAG+="uaccess", ATTR{power/control}="auto"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="27c6", ATTRS{idProduct}=="538c", TAG+="uaccess", ATTR{power/control}="auto"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="27c6", ATTRS{idProduct}=="530c", TAG+="uaccess", ATTR{power/control}="auto"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="27c6", ATTRS{idProduct}=="5840", TAG+="uaccess", ATTR{power/control}="auto"
