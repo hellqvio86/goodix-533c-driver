@@ -6,6 +6,7 @@ blob/
 *.tar.*
 
 # Build artifacts
+/target/
 build/
 *.o
 *.a

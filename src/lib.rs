@@ -1,0 +1,39 @@
+//! Open-source Rust driver for Goodix 53xc USB fingerprint sensors (`27c6:533c`).
+
+pub const GOODIX_VID: u16 = 0x27c6;
+
+/// Supported Goodix 53xc-family USB product IDs.
+pub const SUPPORTED_PIDS: &[u16] = &[
+    0x533c, // Dell XPS 15 9500 / XPS 13 9300
+    0x538c,
+    0x530c,
+    0x5840,
+];
+
+#[derive(Debug, Clone)]
+pub struct DeviceSummary {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub bus_number: u8,
+    pub device_address: u8,
+    pub product_string: Option<String>,
+    pub manufacturer_string: Option<String>,
+}
+
+/// Enumerate connected Goodix 53xc fingerprint sensors via `nusb`.
+pub fn find_devices() -> Result<Vec<DeviceSummary>, nusb::Error> {
+    let mut matches = Vec::new();
+    for dev in nusb::list_devices()? {
+        if dev.vendor_id() == GOODIX_VID && SUPPORTED_PIDS.contains(&dev.product_id()) {
+            matches.push(DeviceSummary {
+                vendor_id: dev.vendor_id(),
+                product_id: dev.product_id(),
+                bus_number: dev.bus_number(),
+                device_address: dev.device_address(),
+                product_string: dev.product_string().map(str::to_owned),
+                manufacturer_string: dev.manufacturer_string().map(str::to_owned),
+            });
+        }
+    }
+    Ok(matches)
+}

@@ -1,0 +1,13 @@
+[package]
+name = "goodix-533c-driver"
+version = "0.1.0"
+edition = "2024"
+description = "Open-source Rust driver for the Goodix 27c6:533c (53xc) fingerprint sensor"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "goodix_533c"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+nusb = "0.1"
