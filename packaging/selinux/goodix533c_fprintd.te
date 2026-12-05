@@ -1,0 +1,10 @@
+module goodix533c_fprintd 1.0;
+
+require {
+    type fprintd_t;
+    type usb_device_t;
+    class chr_file map;
+}
+
+# Allow nusb 0.2 zero-copy mmap() on /dev/bus/usb/* when running inside fprintd_t.
+allow fprintd_t usb_device_t:chr_file map;
