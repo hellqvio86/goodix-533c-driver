@@ -49,7 +49,7 @@ Goal: Produce a complete, self-contained protocol spec in `notes/protocol.md` be
   - Whether the MCU acts as TLS client or TLS server
   - TLS version & cipher suite(s)
   - PSK derivation / default key / sealing behavior (especially how non-SGX Linux handles `PskUnify.c`)
-- [ ] **1.5 FDT & image capture**: Disassemble `FdtModuleUnify.c` (`FdtInitUnify`, `UpdateFdtUpBaseStub`, `IoEvtFdtStub`, `McuPovImageCheckStub`) to document:
+- [x] **1.5 FDT & image capture**: Disassemble `FdtModuleUnify.c` (`FdtInitUnify`, `UpdateFdtUpBaseStub`, `IoEvtFdtStub`, `McuPovImageCheckStub`) to document:
   - Sensor config blob / register init
   - FDT wait-for-finger-down / finger-up event format
   - Raw image dimensions, bit depth (e.g., 12-bit packed), and frame decoding/calibration
@@ -89,14 +89,14 @@ Goal: Establish an authenticated TLS-PSK channel with the `27c6:533c` MCU.
 
 Goal: Capture clean, repeatable grayscale fingerprint images from `27c6:533c`.
 
-- [ ] **4.1 Sensor init & FDT**:
+- [x] **4.1 Sensor init & FDT**:
   - Implement sensor initialization and FDT base calibration
   - Implement finger-down / finger-up detection loop
-- [ ] **4.2 Image capture & decoding**:
+- [x] **4.2 Image capture & decoding**:
   - Request encrypted image frame over TLS-PSK
   - Unpack raw sensor data into 8-bit grayscale image (`width x height`), apply background subtraction/normalization
 - [ ] **4.3 CLI verification (`goodix-533c-driver capture --out frame.pgm`)**:
-  - Capture a live fingerprint to PGM/PNG and verify ridge clarity
+  - Capture a live fingerprint to PGM/PNG and verify ridge clarity *(calibration frame `108x88` verified; live finger capture ready for physical touch test)*
 
 ---
 

@@ -12,9 +12,11 @@ use nusb::transfer::{RequestBuffer, TransferError};
 use nusb::{Device, Interface};
 
 use crate::protocol::{
-    self, Ack, CMD_ACK, CMD_FIRMWARE_VERSION, CMD_NOP, CMD_PRESET_PSK_READ_R, CMD_QUERY_MCU_STATE,
-    CMD_READ_OTP, CMD_READ_SENSOR_REGISTER, CMD_RESET, FLAGS_MESSAGE_PROTOCOL, McuMessage,
-    ProtocolError, USB_CHUNK_SIZE,
+    self, Ack, CMD_ACK, CMD_FIRMWARE_VERSION, CMD_MCU_GET_IMAGE, CMD_MCU_SWITCH_TO_FDT_DOWN,
+    CMD_MCU_SWITCH_TO_FDT_MODE, CMD_MCU_SWITCH_TO_FDT_UP, CMD_MCU_SWITCH_TO_SLEEP_MODE, CMD_NOP,
+    CMD_PRESET_PSK_READ_R, CMD_QUERY_MCU_STATE, CMD_READ_OTP, CMD_READ_SENSOR_REGISTER, CMD_RESET,
+    CMD_UPLOAD_CONFIG_MCU, FLAGS_MESSAGE_PROTOCOL, FLAGS_TLS_DATA, McuMessage, ProtocolError,
+    USB_CHUNK_SIZE,
 };
 use crate::{GOODIX_VID, SUPPORTED_PIDS};
 
@@ -307,5 +309,109 @@ impl GoodixUsb {
         payload.extend_from_slice(&0u32.to_le_bytes());
         let (_, reply) = self.send_command(CMD_PRESET_PSK_READ_R, &payload, true)?;
         Ok(reply.map(|m| m.payload).unwrap_or_default())
+    }
+
+    /// Upload 256-byte GF5288 sensor configuration to MCU (`0x90`).
+    pub fn upload_config_mcu(&self, config: &[u8]) -> Result<bool, UsbError> {
+        let (_, reply) = self.send_command(CMD_UPLOAD_CONFIG_MCU, config, true)?;
+        let payload = reply.map(|m| m.payload).unwrap_or_default();
+        Ok(payload.first().copied() == Some(0x01))
+    }
+
+    /// Execute manual FDT operation (`0x36`).
+    pub fn fdt_manual(&self, payload: &[u8]) -> Result<Vec<u8>, UsbError> {
+        let (_, reply) = self.send_command(CMD_MCU_SWITCH_TO_FDT_MODE, payload, true)?;
+        Ok(reply.map(|m| m.payload).unwrap_or_default())
+    }
+
+    /// Wait for finger down via FDT (`0x32`).
+    pub fn fdt_down(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError> {
+        let packet = protocol::encode_mcu_usb_packet(CMD_MCU_SWITCH_TO_FDT_DOWN, payload, true)?;
+        self.write_raw(&packet)?;
+        let ack_msg = self.read_mcu_message(true)?;
+        let ack = protocol::decode_ack(&ack_msg.payload)?;
+        if ack.command != CMD_MCU_SWITCH_TO_FDT_DOWN {
+            return Err(ProtocolError::UnexpectedCommand {
+                expected: CMD_MCU_SWITCH_TO_FDT_DOWN,
+                actual: ack.command,
+            }
+            .into());
+        }
+        let pack = self.read_pack_timeout(timeout)?;
+        if pack.flags != FLAGS_MESSAGE_PROTOCOL {
+            return Err(ProtocolError::UnexpectedFlags {
+                expected: FLAGS_MESSAGE_PROTOCOL,
+                actual: pack.flags,
+            }
+            .into());
+        }
+        let msg = protocol::decode_mcu_message(&pack.payload, true)?;
+        Ok(msg.payload)
+    }
+
+    /// Wait for finger up via FDT (`0x34`).
+    pub fn fdt_up(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError> {
+        let packet = protocol::encode_mcu_usb_packet(CMD_MCU_SWITCH_TO_FDT_UP, payload, true)?;
+        self.write_raw(&packet)?;
+        let ack_msg = self.read_mcu_message(true)?;
+        let ack = protocol::decode_ack(&ack_msg.payload)?;
+        if ack.command != CMD_MCU_SWITCH_TO_FDT_UP {
+            return Err(ProtocolError::UnexpectedCommand {
+                expected: CMD_MCU_SWITCH_TO_FDT_UP,
+                actual: ack.command,
+            }
+            .into());
+        }
+        let pack = self.read_pack_timeout(timeout)?;
+        if pack.flags != FLAGS_MESSAGE_PROTOCOL {
+            return Err(ProtocolError::UnexpectedFlags {
+                expected: FLAGS_MESSAGE_PROTOCOL,
+                actual: pack.flags,
+            }
+            .into());
+        }
+        let msg = protocol::decode_mcu_message(&pack.payload, true)?;
+        Ok(msg.payload)
+    }
+
+    /// Put sensor/MCU into sleep mode (`0x60`).
+    pub fn sleep_mode(&self) -> Result<(), UsbError> {
+        let packet =
+            protocol::encode_mcu_usb_packet(CMD_MCU_SWITCH_TO_SLEEP_MODE, &[0x01, 0x00], true)?;
+        self.write_raw(&packet)?;
+        let ack_msg = self.read_mcu_message(true)?;
+        let ack = protocol::decode_ack(&ack_msg.payload)?;
+        if ack.command != CMD_MCU_SWITCH_TO_SLEEP_MODE {
+            return Err(ProtocolError::UnexpectedCommand {
+                expected: CMD_MCU_SWITCH_TO_SLEEP_MODE,
+                actual: ack.command,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Request an encrypted image frame (`0x20`) and return the raw `FLAGS_TLS_DATA (0xb2)` payload.
+    pub fn mcu_get_image_tls_payload(&self, request: &[u8]) -> Result<Vec<u8>, UsbError> {
+        let packet = protocol::encode_mcu_usb_packet(CMD_MCU_GET_IMAGE, request, true)?;
+        self.write_raw(&packet)?;
+        let ack_msg = self.read_mcu_message(true)?;
+        let ack = protocol::decode_ack(&ack_msg.payload)?;
+        if ack.command != CMD_MCU_GET_IMAGE {
+            return Err(ProtocolError::UnexpectedCommand {
+                expected: CMD_MCU_GET_IMAGE,
+                actual: ack.command,
+            }
+            .into());
+        }
+        let pack = self.read_pack_timeout(Duration::from_secs(3))?;
+        if pack.flags != FLAGS_TLS_DATA {
+            return Err(ProtocolError::UnexpectedFlags {
+                expected: FLAGS_TLS_DATA,
+                actual: pack.flags,
+            }
+            .into());
+        }
+        Ok(pack.payload)
     }
 }
