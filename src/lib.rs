@@ -1,6 +1,7 @@
 //! Open-source Rust driver for Goodix 53xc USB fingerprint sensors (`27c6:533c`).
 
 pub mod capture;
+pub mod ffi;
 pub mod protocol;
 pub mod tls;
 pub mod usb;

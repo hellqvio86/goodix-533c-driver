@@ -104,7 +104,7 @@ Goal: Capture clean, repeatable grayscale fingerprint images from `27c6:533c`.
 
 Goal: Use the Rust driver natively with `fprintd` / PAM / KDE lockscreen on Fedora 45 without Dell's proprietary blob.
 
-- [ ] **5.1 C-ABI bridge (`src/ffi.rs` + `include/goodix_533c.h`)**:
+- [x] **5.1 C-ABI bridge (`src/ffi.rs` + `include/goodix_533c.h`)**:
   - Export minimal C ABI (`open`, `close`, `capture_frame`, `free_frame`) from the `cdylib`
 - [ ] **5.2 `libfprint` `FpImageDevice` driver**:
   - Write a thin `libfprint` `FpImageDevice` wrapper calling `libgoodix_533c.so` (reusing `libfprint`'s built-in NBIS/SIGFM matcher)
