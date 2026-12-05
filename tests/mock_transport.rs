@@ -23,6 +23,24 @@ impl GoodixTransport for MockTransport {
         Err(UsbError::Timeout)
     }
 
+    fn empty_buffer(&self) {}
+
+    fn nop(&self) -> Result<(), UsbError> {
+        Ok(())
+    }
+
+    fn firmware_version(&self) -> Result<String, UsbError> {
+        Ok("GF5288_MOCK".to_string())
+    }
+
+    fn reset_sensor(&self, _sleep_time: u8) -> Result<Option<u16>, UsbError> {
+        Ok(Some(1))
+    }
+
+    fn read_otp(&self) -> Result<Vec<u8>, UsbError> {
+        Ok(vec![0u8; 32])
+    }
+
     fn preset_psk_read(
         &self,
         _flags: u32,
@@ -37,11 +55,31 @@ impl GoodixTransport for MockTransport {
     }
 
     fn fdt_manual(&self, _payload: &[u8]) -> Result<Vec<u8>, UsbError> {
-        Ok([0x24, 0x01].repeat(12))
+        Ok([0x24, 0x01].repeat(14))
+    }
+
+    fn arm_fdt_down(&self, _payload: &[u8]) -> Result<(), UsbError> {
+        Ok(())
+    }
+
+    fn arm_fdt_up(&self, _payload: &[u8]) -> Result<(), UsbError> {
+        Ok(())
+    }
+
+    fn poll_fdt_event(&self, _expected_cmd: u8, _timeout: Duration) -> Result<Vec<u8>, UsbError> {
+        Ok(vec![0x00; 28])
     }
 
     fn fdt_down(&self, _payload: &[u8], _timeout: Duration) -> Result<Vec<u8>, UsbError> {
-        Ok(vec![0x00; 24])
+        Ok(vec![0x00; 28])
+    }
+
+    fn fdt_up(&self, _payload: &[u8], _timeout: Duration) -> Result<Vec<u8>, UsbError> {
+        Ok(vec![0x00; 28])
+    }
+
+    fn sleep_mode(&self) -> Result<(), UsbError> {
+        Ok(())
     }
 
     fn mcu_get_image_tls_payload(&self, _request: &[u8]) -> Result<Vec<u8>, UsbError> {

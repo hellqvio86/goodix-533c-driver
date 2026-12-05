@@ -36,6 +36,13 @@ pub enum UsbError {
     Protocol(ProtocolError),
 }
 
+impl UsbError {
+    /// Returns `true` when opening the USB device failed due to insufficient permissions.
+    pub fn is_permission_denied(&self) -> bool {
+        matches!(self, Self::Open(err) if err.kind() == nusb::ErrorKind::PermissionDenied)
+    }
+}
+
 impl fmt::Display for UsbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -96,6 +103,11 @@ pub trait GoodixTransport {
     fn write_raw(&self, data: &[u8]) -> Result<(), UsbError>;
     fn read_pack_timeout(&self, timeout: Duration) -> Result<protocol::MessagePack, UsbError>;
     fn read_mcu_message(&self, use_checksum: bool) -> Result<McuMessage, UsbError>;
+    fn empty_buffer(&self);
+    fn nop(&self) -> Result<(), UsbError>;
+    fn firmware_version(&self) -> Result<String, UsbError>;
+    fn reset_sensor(&self, sleep_time: u8) -> Result<Option<u16>, UsbError>;
+    fn read_otp(&self) -> Result<Vec<u8>, UsbError>;
     fn preset_psk_read(
         &self,
         flags: u32,
@@ -104,7 +116,12 @@ pub trait GoodixTransport {
     ) -> Result<Vec<u8>, UsbError>;
     fn upload_config_mcu(&self, config: &[u8]) -> Result<bool, UsbError>;
     fn fdt_manual(&self, payload: &[u8]) -> Result<Vec<u8>, UsbError>;
+    fn arm_fdt_down(&self, payload: &[u8]) -> Result<(), UsbError>;
+    fn arm_fdt_up(&self, payload: &[u8]) -> Result<(), UsbError>;
+    fn poll_fdt_event(&self, expected_cmd: u8, timeout: Duration) -> Result<Vec<u8>, UsbError>;
     fn fdt_down(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError>;
+    fn fdt_up(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError>;
+    fn sleep_mode(&self) -> Result<(), UsbError>;
     fn mcu_get_image_tls_payload(&self, request: &[u8]) -> Result<Vec<u8>, UsbError>;
 }
 
@@ -159,10 +176,14 @@ impl GoodixUsb {
         Ok(usb)
     }
 
-    /// Destructively clear buffered receive bytes and drain stale EP 3 IN transfers.
+    /// Destructively clear buffered receive bytes and drain stale EP 3 IN transfers (bounded).
     pub fn empty_buffer(&self) {
         self.rx_stream.borrow_mut().clear();
-        while self.read_raw_timeout(Duration::from_millis(100)).is_ok() {}
+        for _ in 0..32 {
+            if self.read_raw_timeout(Duration::from_millis(100)).is_err() {
+                break;
+            }
+        }
     }
 
     /// Write raw bytes in 64-byte bulk OUT transfers and verify full write length.
@@ -264,6 +285,13 @@ impl GoodixUsb {
 
         if expect_data || ack.has_data {
             let reply = self.read_mcu_message(true)?;
+            if reply.command != command {
+                return Err(ProtocolError::UnexpectedCommand {
+                    expected: command,
+                    actual: reply.command,
+                }
+                .into());
+            }
             Ok((ack, Some(reply)))
         } else {
             Ok((ack, None))
@@ -294,21 +322,21 @@ impl GoodixUsb {
     }
 
     /// Reset sensor only (does not reset MCU).
-    pub fn reset_sensor(&self, sleep_time: u8) -> Result<(bool, Option<u16>), UsbError> {
+    pub fn reset_sensor(&self, sleep_time: u8) -> Result<Option<u16>, UsbError> {
         let flags = 0x01 | (0x01 << 2);
         let (_, reply) = self.send_command(CMD_RESET, &[flags, sleep_time], true)?;
         let payload = reply
             .ok_or(ProtocolError::MissingReply { command: CMD_RESET })?
             .payload;
         if payload.is_empty() || payload[0] != 0x01 {
-            return Ok((false, None));
+            return Err(ProtocolError::ResetFailed.into());
         }
         let number = if payload.len() >= 3 {
             Some(u16::from_le_bytes([payload[1], payload[2]]))
         } else {
             None
         };
-        Ok((true, number))
+        Ok(number)
     }
 
     /// Read sensor register (`0x82`).
@@ -375,11 +403,19 @@ impl GoodixUsb {
     /// Execute manual FDT operation (`0x36`).
     pub fn fdt_manual(&self, payload: &[u8]) -> Result<Vec<u8>, UsbError> {
         let (_, reply) = self.send_command(CMD_MCU_SWITCH_TO_FDT_MODE, payload, true)?;
-        Ok(reply
+        let data = reply
             .ok_or(ProtocolError::MissingReply {
                 command: CMD_MCU_SWITCH_TO_FDT_MODE,
             })?
-            .payload)
+            .payload;
+        if data.len() != 28 {
+            return Err(ProtocolError::InvalidFdtReply {
+                expected_len: 28,
+                actual_len: data.len(),
+            }
+            .into());
+        }
+        Ok(data)
     }
 
     /// Arm finger-down detection (`0x32`) and verify ACK without blocking on the event.
@@ -400,8 +436,8 @@ impl GoodixUsb {
         Ok(())
     }
 
-    /// Poll for an armed FDT event packet (`0x32` or `0x34`) up to `timeout`.
-    pub fn poll_fdt_event(&self, timeout: Duration) -> Result<Vec<u8>, UsbError> {
+    /// Poll for an armed FDT event packet (`expected_cmd`: `0x32` or `0x34`) up to `timeout`.
+    pub fn poll_fdt_event(&self, expected_cmd: u8, timeout: Duration) -> Result<Vec<u8>, UsbError> {
         let pack = self.read_pack_timeout(timeout)?;
         if pack.flags != FLAGS_MESSAGE_PROTOCOL {
             return Err(ProtocolError::UnexpectedFlags {
@@ -411,19 +447,33 @@ impl GoodixUsb {
             .into());
         }
         let msg = protocol::decode_mcu_message(&pack.payload, true)?;
+        if msg.command != expected_cmd {
+            return Err(ProtocolError::UnexpectedEvent {
+                expected_cmd,
+                actual_cmd: msg.command,
+            }
+            .into());
+        }
+        if msg.payload.len() != 28 {
+            return Err(ProtocolError::InvalidFdtReply {
+                expected_len: 28,
+                actual_len: msg.payload.len(),
+            }
+            .into());
+        }
         Ok(msg.payload)
     }
 
     /// Wait for finger down via FDT (`0x32`).
     pub fn fdt_down(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError> {
         self.arm_fdt_down(payload)?;
-        self.poll_fdt_event(timeout)
+        self.poll_fdt_event(CMD_MCU_SWITCH_TO_FDT_DOWN, timeout)
     }
 
     /// Wait for finger up via FDT (`0x34`).
     pub fn fdt_up(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError> {
         self.arm_fdt_up(payload)?;
-        self.poll_fdt_event(timeout)
+        self.poll_fdt_event(CMD_MCU_SWITCH_TO_FDT_UP, timeout)
     }
 
     /// Put sensor/MCU into sleep mode (`0x60`).
@@ -467,6 +517,26 @@ impl GoodixTransport for GoodixUsb {
         GoodixUsb::read_mcu_message(self, use_checksum)
     }
 
+    fn empty_buffer(&self) {
+        GoodixUsb::empty_buffer(self);
+    }
+
+    fn nop(&self) -> Result<(), UsbError> {
+        GoodixUsb::nop(self)
+    }
+
+    fn firmware_version(&self) -> Result<String, UsbError> {
+        GoodixUsb::firmware_version(self)
+    }
+
+    fn reset_sensor(&self, sleep_time: u8) -> Result<Option<u16>, UsbError> {
+        GoodixUsb::reset_sensor(self, sleep_time)
+    }
+
+    fn read_otp(&self) -> Result<Vec<u8>, UsbError> {
+        GoodixUsb::read_otp(self)
+    }
+
     fn preset_psk_read(
         &self,
         flags: u32,
@@ -484,8 +554,28 @@ impl GoodixTransport for GoodixUsb {
         GoodixUsb::fdt_manual(self, payload)
     }
 
+    fn arm_fdt_down(&self, payload: &[u8]) -> Result<(), UsbError> {
+        GoodixUsb::arm_fdt_down(self, payload)
+    }
+
+    fn arm_fdt_up(&self, payload: &[u8]) -> Result<(), UsbError> {
+        GoodixUsb::arm_fdt_up(self, payload)
+    }
+
+    fn poll_fdt_event(&self, expected_cmd: u8, timeout: Duration) -> Result<Vec<u8>, UsbError> {
+        GoodixUsb::poll_fdt_event(self, expected_cmd, timeout)
+    }
+
     fn fdt_down(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError> {
         GoodixUsb::fdt_down(self, payload, timeout)
+    }
+
+    fn fdt_up(&self, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, UsbError> {
+        GoodixUsb::fdt_up(self, payload, timeout)
+    }
+
+    fn sleep_mode(&self) -> Result<(), UsbError> {
+        GoodixUsb::sleep_mode(self)
     }
 
     fn mcu_get_image_tls_payload(&self, request: &[u8]) -> Result<Vec<u8>, UsbError> {

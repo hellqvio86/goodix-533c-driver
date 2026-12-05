@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B%20(2021%20edition)-orange.svg)](https://www.rust-lang.org/)
 
-🦀 Open-source **Rust** Linux driver and `libfprint` plugin for the Goodix `27c6:533c` (`GF5288_GM168SEC_APP_13016`, 53xc family) USB fingerprint sensor found in the Dell XPS 15 9500 and related Dell laptops — no proprietary vendor blobs required!
+🦀 Open-source **Rust** Linux driver and `libfprint` plugin for the Goodix `27c6:533c` (`GF5288_GM168SEC_APP_13016`, 53xc family) USB fingerprint sensor, verified on the Dell XPS 15 9500 — no proprietary vendor blobs shipped!
 
 ✅ **Working end-to-end on Fedora 45 (KDE Plasma 6)**: `fprintd-enroll`, `fprintd-verify`, KDE Settings enrollment, lock screen unlock, and `sudo` PAM authentication.
 
@@ -77,7 +77,16 @@ cd goodix-533c-driver
 make install-libfprint-fedora
 ```
 
-This builds `libgoodix_533c.so` and patched `libfprint-2.so.2.0.0` inside a clean Fedora 45 container, backs up the stock Fedora library to `/var/tmp/libfprint-2.so.2.0.0.fedora-bak`, installs the udev rule, restores SELinux contexts, and restarts `fprintd`. To restore stock `libfprint`, run `make uninstall-libfprint-fedora`.
+This builds `libgoodix_533c.so.0` and patched `libfprint-2.so.2.0.0` inside a clean Fedora 45 container, backs up the stock Fedora library under `/var/lib/goodix-533c/` (keyed by `libfprint` NVR), installs the udev rule, restores SELinux contexts, and restarts `fprintd`. To restore stock `libfprint` (or `dnf reinstall libfprint` if distro `libfprint` was upgraded), run `make uninstall-libfprint-fedora`.
+
+### Verify Release Provenance
+
+Every GitHub Release includes `SHA256SUMS.txt`, a CycloneDX 1.5 SBOM, `BUILD_METADATA.json`, and GitHub SLSA build provenance attestations:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+gh attestation verify goodix-533c-driver-*.fc45.x86_64.rpm --owner hellqvio86
+```
 
 ---
 
@@ -92,10 +101,12 @@ sudo dnf install -y gcc
 rustup component add rustfmt clippy
 ```
 
-### 2. Grant Non-Root USB Access (udev rule)
+### 2. Grant Non-Root USB Access for Developer CLI (Opt-In)
+
+The default `udev/60-goodix-533c.rules` only enables USB autosuspend (`fprintd` runs as root and does not need `uaccess`). For local non-root CLI testing on a single-user dev machine, install the opt-in rule:
 
 ```bash
-sudo cp udev/60-goodix-533c.rules /etc/udev/rules.d/
+sudo cp udev/60-goodix-533c-cli.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 sudo udevadm trigger -s usb -a idVendor=27c6
 ```
@@ -112,11 +123,11 @@ cargo run -- info
 # 🔐 Verify in-process TLS 1.2 PSK handshake
 cargo run -- tls-test
 
-# 🖼️ Capture a background calibration frame (no finger)
-cargo run -- capture-cal /tmp/clear.pgm
+# 🖼️ Capture a background calibration frame (no finger; mode 0600)
+cargo run -- capture-cal ./clear.pgm
 
-# 👆 Wait for finger touch and capture a normalized 8-bit fingerprint PGM
-cargo run -- capture /tmp/finger.pgm --timeout 15
+# 👆 Wait for finger touch and capture a normalized 8-bit fingerprint PGM (mode 0600)
+cargo run -- capture ./finger.pgm --timeout 15
 ```
 
 ### 4. Build Packages in Containers
@@ -144,6 +155,15 @@ To auto-format code:
 ```bash
 make fmt
 ```
+
+---
+
+## 🛡️ Threat Model & Security Notes
+
+- **All-zero factory PSK**: Goodix `27c6:533c` sensors ship with an all-zero 32-byte PSK. `verify_default_psk` confirms the sensor reports the expected factory SHA-256, but **does not** authenticate the USB peer against a physical attacker who spoofs `27c6:533c` with a USB gadget and replays captured/synthetic images to `fprintd` → PAM.
+- **Root-only default access**: The default udev rule (`udev/60-goodix-533c.rules`) does **not** grant `uaccess` to unprivileged session processes, so arbitrary user processes cannot read raw biometric frames or send raw USB opcodes.
+- **Opcode allowlist**: `encode_mcu_message` enforces `ALLOWED_OPCODES` in code and rejects flash-erase (`0xa4`), PSK-write (`0xe0`), firmware-write (`0xf0`), and sensor-register-write (`0x80`) opcodes.
+- **Biometric files**: CLI `capture` / `capture-cal` write PGMs with mode `0600`, refuse symlinks, and refuse overwriting existing files without `--force`.
 
 ---
 

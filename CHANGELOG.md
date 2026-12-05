@@ -3,6 +3,17 @@
 All notable changes to `goodix-533c-driver` are documented in this file.
 This file drives both the RPM `%changelog` (via `packaging/sync-changelog.py`) and GitHub Release notes.
 
+## [0.3.5] - 2026-12-05
+- Fix `PackStream` late-padding desync, reject unknown pack flags, and make header errors sticky until `clear()` (P0.1).
+- Add self-contained `GoodixTlsSession::decrypt_frame` with `poisoned` state and transparent FFI session recovery (`GOODIX_533C_ERR_SESSION`) (P0.2).
+- Validate FDT event commands (`0x32`/`0x34`), 28-byte FDT replies, `send_command` reply opcodes, and `reset_sensor` failures (P0.3).
+- Route all C-ABI functions through `ffi_call` + `fail()` so `goodix_533c_last_error_code()` always matches the returned status, add `GOODIX_533C_ERR_ACCESS`, and guard `out_len > isize::MAX` (P0.4).
+- Fix `libfprint/goodix533c.c` stale-result race with generation counter, implement `AWAIT_FINGER_OFF`, use 200ms poll slices, and wipe frame buffer with `explicit_bzero` (P1.1 / P1.6).
+- Enforce `ALLOWED_OPCODES` in `encode_mcu_message` and fix `AGENTS.md` opcode labels (P1.4).
+- Add `libgoodix_533c.so.0` ELF SONAME, `goodix_533c_abi_version()`, `[profile.release] panic = "unwind"`, and CI ABI/ASan/UBSan checks (P1.5 / P2.5).
+- Write CLI biometric PGMs with `0600` permissions, `O_NOFOLLOW` symlink refusal, `--force` flag, and `Zeroizing` buffers (P1.6).
+- Tighten default udev rule (remove default `uaccess`, add opt-in `udev/60-goodix-533c-cli.rules`), document threat model & `gh attestation verify` in `README.md`, unify `packaging/pins.env`, gate releases on `v*` tags, and add `bin/renovate/run.sh` + `renovate.json` (P1.2, P1.3, P1.7, P2.2).
+
 ## [0.3.4] - 2026-12-05
 - Bundle patched `libfprint-2.so.2.0.0` in `/usr/lib64/goodix-533c/` with `/etc/ld.so.conf.d/` override so a single `dnf install` enables `fprintd` without conflicting with Fedora's `libfprint` RPM.
 

@@ -1,541 +1,427 @@
 # Critical Review TODO — goodix-533c-driver
 
-Review basis: `goodix-533c-driver-main.zip` (version `0.3.1`, Rust 2021, MSRV 1.88).
-This is an agent execution plan based on static inspection of the supplied source.
-No live USB hardware was available. A local Rust test run could not be completed because
-the execution environment denied permission to launch `cargo`; do not interpret this
-review as a passing or failing build.
+Review basis: `goodix-533c-driver-main.zip`, crate version **0.3.4** (2026-12-05), Rust 2021, MSRV 1.88.
+This file **replaces** the repository's existing `todo.md` (a 0.3.1-era review in which every box is
+ticked, several of them wrongly — see "Status of the previous review").
 
-## Agent guardrails
+## How this review was done
 
-- Do not implement or send firmware-write, flash-erase, or PSK-write commands. Keep all
-  hardware operations read-only unless the project owner explicitly approves a specific
-  write operation.
-- Treat fingerprint images, templates, and enrollment data as highly sensitive. Do not
-  add persistent capture logging, telemetry, upload, or debug dumps by default.
-- Do not claim support for a USB PID merely because it appears related to the 53xc family.
-  The supplied protocol and live validation notes establish `27c6:533c`; other PIDs need
-  independent validation.
-- Preserve the clean-room implementation and document evidence for protocol assumptions.
-- Make focused changes. Do not add broad test suites that do not exercise a meaningful
-  failure mode. Each task below includes a concrete acceptance criterion.
-- Update this file as tasks are completed, and record hardware-dependent results separately
-  from CI results.
+Static reading of every Rust, C, Python, Dockerfile, spec, udev, SELinux and workflow file, plus
+real tool runs with a Rust **1.88.0** toolchain (the declared MSRV):
 
-## Executive assessment
+| Check | Result |
+| --- | --- |
+| `cargo check --locked --all-targets` (1.88.0) | pass |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --all-targets --all-features -- -D warnings` | pass |
+| `cargo test --locked --all-targets` | pass (28 unit + 3 integration) |
+| `cargo build --release --locked` | pass; 12 exported `goodix_533c_*` symbols match the header |
+| Not run | container/RPM/DEB builds, libfprint meson build, C smoke test, SELinux, **any hardware** |
 
-The project has made substantial progress: the Rust modules have understandable
-responsibilities, the protocol is documented, the custom TLS implementation has loopback
-tests, the C ABI is separated from the libfprint adapter, and packaging/CI are present.
-The claimed Fedora 45 end-to-end enrollment and PAM validation is valuable.
+Evidence tags used below:
+- **[CONFIRMED]** reproduced with a throwaway test in a scratch copy (repro snippets are in this file).
+- **[STATIC]** established by reading the code; not executed.
+- **[HW]** needs a physical `27c6:533c` to settle; do not guess.
 
-However, this is a security-sensitive hardware driver handling biometric data, and several
-core reliability and integration risks remain. The highest-priority issue is USB stream
-framing: the current read path can discard bytes belonging to a subsequent packet when a
-bulk read returns more than one framed message. The TLS implementation is a custom,
-security-critical partial TLS 1.2 implementation and needs much stronger negative testing
-and explicit bounds. The libfprint adapter and packaging also make support and installation
-claims broader than the evidence in the repository.
+A green build does not mean the driver is correct. The three [CONFIRMED] defects below pass every
+existing test.
 
-### Highest-priority findings
+## Agent guardrails (carry forward)
 
-1. **USB receive framing can lose data.** `read_pack_timeout()` reads a transfer into a
-   temporary vector, extracts one message, and discards any trailing bytes. If the device
-   returns multiple messages or a message plus the next message in one transfer, the next
-   read starts after those bytes have already been consumed. This is especially dangerous
-   around FDT events and TLS records.
-2. **The receive parser has no explicit maximum frame size / bounded accumulation.**
-   The outer length is 16-bit, but the transport accumulates based on it and repeatedly
-   reads without a total deadline or an upper-level stream buffer.
-3. **TLS parser and cryptographic state machine are bespoke and narrowly scoped.**
-   It does not validate all ClientHello structure, record versions, extensions, or
-   handshake ordering/fragmentation cases. CBC error handling has distinguishable padding
-   and MAC failures. This is not a general-purpose TLS implementation and must be treated
-   as a tightly constrained device protocol implementation.
-4. **Supported PID list is over-broad relative to evidence.** `27c6:538c`, `530c`, and
-   `5840` are enumerated, allowed by udev, and registered in libfprint, while the protocol
-   notes and live validation describe `27c6:533c`. A related family label is not proof of
-   identical firmware/protocol/calibration.
-5. **The libfprint driver is injected by brittle textual patching into a moving upstream
-   checkout.** CI clones the current default branch with `--depth 1`; the patcher asserts
-   exact source snippets and inserts a hard-coded `/usr/lib64` dependency path. This can
-   break without a project change and the resulting binary may not match the host's
-   installed libfprint ABI.
-6. **Packaging is architecture-inconsistent.** Debian metadata and Docker packaging hard-code
-   `/usr/lib/x86_64-linux-gnu` even though the package architecture is derived dynamically.
-   ARM builds would install the shared object into the wrong directory.
-7. **README/build metadata are stale after the OpenSSL removal.** The README still asks
-   for OpenSSL development packages; the Debian libfprint image installs OpenSSL packages;
-   RPM Cargo metadata still declares `openssl-libs`; and the Fedora libfprint image installs
-   `openssl-devel`. These are unnecessary dependencies or misleading instructions.
-8. **C ABI safety claims are stronger than the actual contract.** `catch_unwind` cannot
-   make arbitrary invalid non-null pointers safe. The header must state pointer ownership,
-   lifetime, aliasing, thread-safety, and one-handle-at-a-time rules precisely. Open errors
-   discard the structured error code.
-9. **Test coverage is not representative of the risky paths.** The integration mock tests
-   only PSK hash verification. There are no transport stream-reassembly tests, TLS malformed
-   record tests, FDT state-machine tests, or libfprint lifecycle tests.
-10. **The repository's existing `todo.md` contains stale claims.** It says several old
-    tasks are open despite the current code, and references OpenSSL, old versions, and
-    incomplete integration state. Replace it with this current plan and keep it current.
+- Never send firmware-write, flash-erase or PSK-write opcodes to hardware (`0xa4`, `0xe0`, `0xf0`;
+  see P1.4, AGENTS.md currently mislabels them). All hardware work stays read-only unless the owner
+  approves a specific write.
+- Fingerprint images are biometric data. No new persistent dumps, telemetry or debug captures by default.
+- Only `27c6:533c` is validated. Do not add PIDs.
+- Do not commit vendor binaries/blobs. Keep scratch material in gitignored `blob/`.
+- Each task has an acceptance criterion. Add a regression test for every fix, tick the box only when
+  that test exists and passes, and record hardware-dependent results separately from CI results.
+- Keep `make check` green and MSRV 1.88 compatible (no newer std APIs).
+
+## Findings at a glance
+
+| ID | Sev | Tag | Summary |
+| --- | --- | --- | --- |
+| P0.1 | High | CONFIRMED | `PackStream` leaves stale zero padding in the buffer; a later `00 00 00 00` parses as a valid empty pack and desyncs the reply stream |
+| P0.2 | High | CONFIRMED | Partial TLS record returns `Ok(empty)` and poisons `rx_buf`; one lost frame wedges capture until reopen; no recovery path |
+| P0.3 | High | STATIC | FDT events and replies are never validated (any MCU message counts as "finger down"; short calibration reply leaves zeroed thresholds) |
+| P0.4 | Med | CONFIRMED | `goodix_533c_last_error_code()` disagrees with the returned status on timeout, null-handle and panic paths |
+| P1.1 | High | STATIC/HW | libfprint driver: stale result delivered into a new state, finger-up logic can double-trigger, documented `AWAIT_FINGER_OFF` not implemented |
+| P1.2 | High | STATIC | RPM shadows the distro `libfprint` with a pinned copy (silent loss of security updates); `make install-libfprint-fedora` can downgrade on uninstall |
+| P1.3 | Med | STATIC | No device-trust/threat model; `uaccess` udev rule gives every session process raw sensor access; VID:PID spoofing feeds images to PAM |
+| P1.4 | Med | STATIC | Opcode safety guard is documentation-only and AGENTS.md has the dangerous opcodes mislabelled |
+| P1.5 | Med | CONFIRMED | `libgoodix_533c.so` has no SONAME/ABI version but is shipped as a system library |
+| P1.6 | Med | STATIC | CLI writes biometric PGMs world-readable-by-umask, symlink-following; frames never zeroized |
+| P1.7 | Med | STATIC | Every push to `main` auto-publishes a release; pins duplicated in four places; Docker pins not auto-updated |
+| P2.x | Low | mixed | Test architecture, stale docs/provenance, dead background capture, panics/unchecked casts, CI gaps |
 
 ---
 
 ## P0 — Correctness and data integrity
 
-### [x] P0.1 Implement persistent USB receive buffering
-
-**Files:** `src/usb.rs`, `src/protocol.rs`, `tests/`
-
-- Add a receive buffer owned by `GoodixUsb` (or a dedicated transport/framing type).
-- Append each completed bulk-IN transfer to that buffer.
-- Parse exactly one outer packet at a time and retain all trailing bytes for the next call.
-- Ensure a packet split over multiple USB transfers is reassembled without losing bytes.
-- Define how zero-length transfers, short transfers, timeout with partial buffered data, and
-  malformed headers are handled.
-- Do not silently clear buffered bytes during ordinary recovery unless the caller explicitly
-  requests a destructive drain and the state is known to be desynchronized.
-- Add deterministic tests for:
-  - one packet in one transfer;
-  - one packet split over two or more transfers;
-  - two complete packets in one transfer;
-  - one complete packet plus a partial next packet;
-  - partial packet followed by timeout and later completion;
-  - malformed length/checksum followed by a known recovery action.
-
-**Acceptance:** all framing cases pass without losing, duplicating, or reordering bytes.
-The test must exercise the same buffering implementation used by `GoodixUsb`.
-
-### [x] P0.2 Bound all USB frame accumulation and enforce deadlines
-
-**Files:** `src/usb.rs`, `src/protocol.rs`
-
-- Define a documented maximum outer payload size based on actual device protocol limits,
-  not merely the `u16` representational maximum.
-- Reject oversized lengths before allocating or reading indefinitely.
-- Use one absolute deadline for a multi-transfer packet read; do not restart the full timeout
-  for every continuation transfer.
-- Distinguish timeout, cancelled transfer, endpoint stall, device removal, and malformed
-  protocol data instead of mapping every cancelled transfer to `Timeout`.
-- Verify the actual transfer byte count and handle short writes explicitly where the `nusb`
-  API exposes it.
-- Add tests for oversized advertised lengths, repeated empty/short reads, and deadline expiry.
-
-**Acceptance:** malformed or disconnected devices cannot cause unbounded allocation or
-unbounded waiting in a packet read.
-
-### [x] P0.3 Validate ACK semantics consistently
-
-**Files:** `src/protocol.rs`, `src/usb.rs`
-
-- Inspect `decode_ack()` and require the ACK-valid bit, not merely a matching echoed command.
-- Reject reserved/unknown status bits if the protocol defines them as invalid.
-- In `arm_fdt_down()` and `arm_fdt_up()`, verify that the received MCU message command is
-  `CMD_ACK` before decoding its payload.
-- Ensure all command paths consistently validate ACK command echo and data-present semantics.
-- Do not treat an absent response payload as a successful empty result where the caller
-  requires data; return a typed protocol error instead.
-
-**Acceptance:** invalid ACK status, wrong outer command, wrong echoed command, and missing
-required data all fail with actionable errors.
-
-### [x] P0.4 Restrict default hardware support to verified devices
-
-**Files:** `src/lib.rs`, `src/usb.rs`, `udev/60-goodix-533c.rules`,
-`libfprint/goodix533c.c`, `README.md`, `notes/`
-
-- Default the supported PID list and libfprint ID table to `27c6:533c` unless the project
-  has reproducible protocol/capture validation for each additional PID.
-- If retaining additional PIDs, add a per-PID compatibility table with hardware identity,
-  firmware version, protocol differences, calibration evidence, and test status.
-- Avoid enabling udev access for unverified devices.
-- Clearly label unverified IDs as experimental rather than supported.
-- Add a guard before initialization so an unsupported PID cannot proceed into sensor
-  configuration or capture.
-
-**Acceptance:** every PID accepted by enumeration, udev, and libfprint has documented
-evidence; otherwise only `27c6:533c` is enabled.
-
----
-
-## P1 — TLS security and robustness
-
-### [x] P1.1 Harden TLS record framing and handshake parsing
-
-**Files:** `src/tls.rs`, `notes/protocol.md`, `tests/`
-
-- Validate the TLS record version (`03 03`) and permitted record content types.
-- Enforce a conservative maximum record length before buffering or allocation.
-- Validate ClientHello legacy version, session-ID length, cipher-suite vector length,
-  compression methods, and extension vector boundaries.
-- Require the expected cipher suite and explicitly reject unsupported extensions or
-  negotiate only the exact known-safe subset.
-- Validate ClientKeyExchange identity structure and any expected identity value/length
-  if the device protocol requires one.
-- Reject trailing or concatenated unexpected handshake messages unless explicitly supported.
-- Support handshake messages split across TLS records only if the device actually uses this;
-  otherwise reject with a documented protocol-specific error.
-- Add explicit handshake state transitions so out-of-order CCS, duplicate CKE, duplicate
-  Finished, and application data before handshake completion are rejected.
-
-**Acceptance:** malformed/truncated/oversized records and invalid handshake sequences fail
-cleanly without panic, hang, or excessive allocation.
-
-### [x] P1.2 Make CBC record validation resistant to distinguishable failure paths
-
-**Files:** `src/tls.rs`
-
-- Current CBC decryption reports padding failures separately from MAC failures and exits
-  early after padding validation. Use a well-reviewed constant-time TLS CBC validation
-  implementation where possible.
-- If retaining the custom implementation, implement constant-time padding and MAC checks
-  across the full permitted padding range and return one generic record-authentication error.
-- Review whether the current padding-length handling matches TLS 1.2 CBC semantics for all
-  valid block-aligned records.
-- Add known-answer vectors for valid and invalid padding/MAC combinations.
-- Ensure sequence numbers are advanced only after successful authenticated record processing.
-- Do not log plaintext, PSK bytes, or decrypted fingerprint image contents.
-
-**Acceptance:** no externally distinguishable padding-vs-MAC error; valid vectors decrypt
-correctly; corrupted records fail without state advancement.
-
-### [x] P1.3 Protect secret material lifecycle
-
-**Files:** `src/tls.rs`, `src/ffi.rs`
-
-- Zeroize PSK, premaster secret, master secret, MAC keys, and AES keys when sessions/handshake
-  state are dropped. Use a maintained zeroization crate rather than hand-written volatile
-  clearing.
-- Avoid cloning secret-bearing state unnecessarily.
-- Confirm `DEFAULT_PSK` is not printed or exposed through diagnostics.
-- Document the all-zero factory PSK assumption and the security implications; do not imply
-  that PSK hash verification authenticates a device against a malicious USB peer.
-- Consider a future user-supplied PSK interface only if a real device use case exists; do not
-  add PSK-write functionality.
-
-**Acceptance:** secret-bearing structs have explicit zeroization-on-drop and no secret values
-appear in logs/errors.
-
-### [x] P1.4 Add TLS regression and adversarial tests
-
-**Files:** `src/tls.rs`, `tests/`
-
-- Add independent RFC 5246/RFC 4279 test vectors for PRF, premaster construction, key block,
-  record MAC, AES-CBC encryption/decryption, and Finished verify data.
-- Add tests for wrong PSK, tampered ClientHello random, malformed cipher list, bad record
-  version, oversized record, truncated record, invalid CCS, invalid Finished, wrong sequence
-  number, and replayed record.
-- Keep loopback tests, but do not use a client implementation that duplicates the same
-  helper logic as the server for every assertion; independent vectors are needed to catch
-  shared implementation bugs.
-- Fuzz the pure parsing functions (`parse_handshake_msg`, `take_tls_record`, protocol decoders)
-  with bounded inputs if a fuzz harness is added.
-
-**Acceptance:** tests cover protocol boundaries and cryptographic known-answer vectors, not
-just successful self-interaction.
-
----
-
-## P1 — FFI and libfprint lifecycle
-
-### [x] P1.5 Make C ABI error reporting consistent
-
-**Files:** `src/ffi.rs`, `include/goodix_533c.h`, `libfprint/goodix533c.c`
-
-- `open_with_usb()` returns a structured error code and message, but `goodix_533c_open*()`
-  discards the code and only returns NULL. Add an ABI-compatible `open_ex` API that returns
-  a status code and writes the handle through an out-parameter, or document and expose a
-  stable error-code accessor for the most recent open failure.
-- Preserve existing symbols if ABI compatibility matters.
-- Ensure every exported function has a documented return/error contract.
-- Ensure all error strings are stable enough for diagnostics but are not parsed as API codes.
-- Add tests for each error mapping and for open failure reporting.
-
-**Acceptance:** C callers can distinguish not-found, permissions/USB, PSK mismatch, TLS,
-capture, timeout, invalid argument, and panic failures without parsing text.
-
-### [x] P1.6 Define and enforce C ABI ownership and concurrency rules
-
-**Files:** `include/goodix_533c.h`, `src/ffi.rs`
-
-- Document that handles are opaque, created only by open, closed exactly once, and must not
-  be used after close.
-- Document whether a handle may be used from multiple threads. The current mutable access
-  through raw pointers is not safe for concurrent calls; either enforce single-threaded use
-  in the API contract or add synchronization and a clear busy/error response.
-- Document output-buffer validity, size, aliasing, and lifetime requirements.
-- Document `goodix_533c_last_error()` thread-local pointer lifetime and that the pointer is
-  invalidated by the next API call on the same thread.
-- Add C header compile tests and a tiny C smoke consumer in CI.
-- Do not claim that null checks plus `catch_unwind` make arbitrary invalid pointers safe.
-
-**Acceptance:** the public header fully specifies ownership/threading/lifetime and compiles
-with a C compiler in CI.
-
-### [x] P1.7 Fix libfprint worker cancellation and event sequencing
-
-**Files:** `libfprint/goodix533c.c`, `src/ffi.rs`
-
-- Audit every libfprint callback and worker-thread transition against the supported libfprint
-  API version. The worker must not call libfprint APIs directly; main-context delivery must
-  remain the only path for reporting results.
-- `join_capture_thread()` synchronously joins a worker. Ensure the worker's USB wait is
-  bounded and cancellation latency is acceptable during deactivate/close.
-- Make cancellation interruptible rather than relying solely on a potentially long timeout.
-- Verify that a timed-out finger-down wait remains correctly armed, and that state changes
-  do not leave stale FDT events queued for the next operation.
-- Review the `need_finger_up` and `stop_requested` state transitions for races, including
-  deactivate while waiting for finger-up, close during capture, and rapid activate/deactivate.
-- Ensure every path reports finger status consistently and does not report finger-up before
-  libfprint has accepted the image.
-- Add a reproducible integration test or scripted manual test for enrollment, verification,
-  cancellation, daemon restart, and lock/unlock cycles.
-
-**Acceptance:** no stuck `fprintd`, unbounded close/deactivate, stale event reuse, or duplicate
-capture callbacks across repeated lifecycle transitions.
-
-### [x] P1.8 Pin and validate the libfprint integration target
-
-**Files:** `packaging/Dockerfile.libfprint-fedora`,
-`packaging/Dockerfile.libfprint-debian`, `libfprint/patch-libfprint.py`, `.github/workflows/ci.yml`
-
-- Replace `git clone --depth 1` of an unpinned default branch with a known libfprint tag or
-  commit per supported distro.
-- Record the upstream commit and supported libfprint ABI/API version in the repository.
-- Make patching idempotent and validate all expected insertion points before modifying files.
-- Avoid relying on one exact upstream source snippet without a clear diagnostic and version
-  check.
-- Replace hard-coded `/usr/lib64` library lookup with Meson/compiler multiarch-aware lookup.
-- Verify the built plugin's dynamic dependencies and runtime loader path.
-- Do not distribute a replacement `libfprint-2.so.2.0.0` without a clear compatibility and
-  rollback strategy for the target distro version.
-
-**Acceptance:** CI builds against pinned Fedora and Debian libfprint revisions, and the
-patcher fails early with a useful message on unsupported upstream revisions.
-
----
-
-## P1 — Packaging, installation, and release integrity
-
-### [x] P1.9 Fix Debian multiarch paths
-
-**Files:** `Cargo.toml`, `packaging/Dockerfile.deb`,
-`packaging/Dockerfile.libfprint-debian`
-
-- Stop hard-coding `/usr/lib/x86_64-linux-gnu`.
-- Use the target's multiarch triplet (`dpkg-architecture -qDEB_HOST_MULTIARCH`) or the
-  correct Cargo deb metadata mechanism.
-- Ensure the `.deb` control architecture matches the actual binary architecture.
-- Add package-content assertions for amd64 and arm64 builds if both are claimed.
-- Check `libgoodix_533c.so` ends up in the loader's default search path.
-
-**Acceptance:** package file lists and `ldconfig` resolve the library correctly on each
-advertised Debian architecture.
-
-### [x] P1.10 Remove stale OpenSSL dependencies and instructions
-
-**Files:** `README.md`, `Cargo.toml`, `packaging/Dockerfile.libfprint-fedora`,
-`packaging/Dockerfile.libfprint-debian`, RPM metadata
-
-- Remove `openssl-devel` from developer prerequisites unless a remaining component actually
-  links to OpenSSL.
-- Remove `libssl-dev` / `openssl-devel` from container images if not required by upstream
-  libfprint build.
-- Remove `openssl-libs` from `[package.metadata.generate-rpm.requires]`.
-- Search the entire repository for stale OpenSSL references and update only those that are
-  genuinely obsolete; keep protocol notes explaining the historical implementation if useful.
-- Add a CI check that the produced driver/library does not dynamically link to libssl/libcrypto
-  if zero OpenSSL dependency remains a project guarantee.
-
-**Acceptance:** dependency metadata, README, and actual ELF dependencies agree.
-
-### [x] P1.11 Make package install/uninstall scripts safe and reversible
-
-**Files:** `Makefile`, `packaging/debian/postinst`, `packaging/debian/postrm`,
-`packaging/goodix-533c-driver.spec`, CI
-
-- RPM spec installs a precompiled SELinux policy module and attempts to load it in scriptlets.
-  Ensure the policy file is always built, packaged, labeled correctly, and removed only when
-  the package is actually removed.
-- Avoid silently swallowing all install failures where doing so leaves a partially installed
-  driver. Distinguish optional host tooling from required actions.
-- Review Debian maintainer scripts for idempotence and correct upgrade/remove behavior.
-- `make install-libfprint-fedora` overwrites the system libfprint shared object. Add explicit
-  preflight checks for distro/version/architecture, preserve metadata/permissions/SELinux
-  labels, and make rollback possible if any later step fails.
-- Ensure uninstall restores the original library and handles missing/partial backup safely.
-- Do not restart system services or replace system libraries without clear user confirmation
-  and a clear description of the impact.
-
-**Acceptance:** install, upgrade, failed install, uninstall, and rollback are repeatable and
-leave the host in a known state.
-
-### [x] P1.12 Make release artifacts reproducible and verifiable
-
-**Files:** `.github/workflows/ci.yml`, packaging Dockerfiles
-
-- Pin container base images to distro release digests or document the intentional moving-base
-  policy.
-- Pin libfprint source as above.
-- Publish build metadata: source commit, Rust version, target triple, distro base, and
-  libfprint commit.
-- Verify checksums after download and document that SHA256 checksums provide integrity only
-  when obtained through a trusted release channel.
-- Consider signing release artifacts and publishing provenance/attestations.
-- Ensure the release workflow cannot accidentally publish a release built from an unreviewed
-  or unexpected branch state; document the current push-to-main release behavior.
-
-**Acceptance:** each artifact can be traced to an exact source commit and build environment.
-
----
-
-## P2 — Capture quality, diagnostics, and maintainability
-
-### [x] P2.1 Reconcile image-processing documentation with implementation
-
-**Files:** `README.md`, `src/capture.rs`, `notes/`
-
-- README currently describes 4×4 fixed-pattern grid removal, while the current normalization
-  implementation performs 4×4 sub-grid equalization followed by a 17×17 local high-pass
-  filter. Align the description and changelog terminology with the actual algorithm.
-- Explain that `normalize_with_background()` subtracts the background only for non-native
-  frame lengths; for the expected full sensor frame it currently processes the finger frame
-  directly. Confirm this is intentional and document why, or correct the algorithm.
-- Add synthetic image tests that demonstrate the intended removal of grid offsets and
-  low-frequency vignetting without destroying ridge-scale detail.
-- Test edge behavior, flat images, saturated images, and low-contrast images.
-- Record the exact capture parameters and validation method used for any claimed quality
-  improvement.
-
-**Acceptance:** documentation matches code and image-processing changes have objective
-synthetic regression tests plus recorded hardware comparison.
-
-### [x] P2.2 Validate capture data before image processing
-
-**Files:** `src/capture.rs`, `src/usb.rs`
-
-- Require exact expected decrypted image payload length (`PACKED_IMAGE_BYTES`) before
-  decoding.
-- Validate OTP response length/status and config upload response before proceeding.
-- Validate FDT event command/response structure and expected minimum/exact lengths.
-- Avoid silently substituting calibration defaults when an FDT response is malformed unless
-  that fallback is explicitly justified and observable.
-- Add typed errors for invalid sensor response versus transport failure.
-
-**Acceptance:** malformed device responses cannot produce plausible-looking but invalid
-fingerprint images.
-
-### [x] P2.3 Improve diagnostic output without leaking biometrics
-
-**Files:** `src/main.rs`, `src/usb.rs`, `README.md`
-
-- Make `--verbose` effective or remove it. The CLI currently parses the flag, but diagnostics
-  should be audited to ensure it actually changes output in every relevant command.
-- Add structured stage-level diagnostics for enumeration, interface claim, firmware query,
-  PSK verification, reset, OTP, TLS handshake, calibration, FDT, and image capture.
-- Include USB bus/address and PID in diagnostics, but never dump PSK, decrypted TLS payload,
-  raw fingerprint pixels, or biometric images by default.
-- Add an explicit opt-in raw-frame dump only if it writes locally with restrictive permissions,
-  clearly warns that the file is biometric data, and never overwrites unexpectedly.
-
-**Acceptance:** `--verbose` gives useful reproducible diagnostics without exposing biometric
-or key material.
-
-### [x] P2.4 Improve API and error type consistency
-
-**Files:** `src/protocol.rs`, `src/usb.rs`, `src/tls.rs`, `src/capture.rs`, `src/ffi.rs`
-
-- Give errors stable categories and preserve source errors (`Error::source`) where practical.
-- Avoid collapsing USB cancellation into timeout.
-- Distinguish missing ACK, invalid ACK, missing response, invalid response, and device removal.
-- Add context to errors at subsystem boundaries without duplicating long low-level messages.
-- Review `unwrap_or_default()` response handling where it converts missing required data into
-  an empty successful result.
-
-**Acceptance:** callers can make safe retry/recovery decisions based on typed error categories.
-
-### [x] P2.5 Reduce unsafe surface and document invariants
+### [x] P0.1 Fix `PackStream` padding/resync bug  — [CONFIRMED]
+
+**Files:** `src/protocol.rs` (`PackStream::try_take_pack`), `src/usb.rs` (`read_pack_timeout`)
+
+**Problem.** After extracting a pack, `try_take_pack` only discards the zero padding up to the 64-byte
+boundary if the *whole* padded span is already buffered. If the padding arrives in a later bulk
+transfer, it stays in the buffer. On the next call the 4 zero bytes `00 00 00 00` satisfy the header
+checksum (0+0+0 == 0) with length 0, so the framer returns a bogus `MessagePack { flags: 0, payload: [] }`.
+`read_mcu_message` then fails with `UnexpectedFlags`, and the real next reply is now one message behind.
+Separately, a header error (bad checksum / oversize) is returned without consuming anything, so every
+later call returns the same error until someone calls `empty_buffer()`.
+
+**Repro (add as a regression test in `protocol.rs`; currently prints the bogus pack):**
+```rust
+#[test]
+fn late_padding_must_not_produce_phantom_pack() {
+    let p1 = encode_message_pack(FLAGS_MESSAGE_PROTOCOL, b"hello").unwrap();
+    let mut s = PackStream::new();
+    s.push(&p1);
+    assert_eq!(s.try_take_pack().unwrap().unwrap().payload, b"hello");
+    s.push(&vec![0u8; USB_CHUNK_SIZE - p1.len()]); // padding arrives in the next transfer
+    assert_eq!(s.try_take_pack().unwrap(), None);  // today: Ok(Some(MessagePack{flags:0,payload:[]}))
+}
+```
+
+**Do:**
+- Track `pad_owed` (bytes remaining to the 64-byte boundary after a pack). Discard up to `pad_owed`
+  leading zero bytes whenever data is pushed or taken; stop at the first non-zero byte.
+- Reject unknown `flags` (allow only `0xa0`, `0xb0`, `0xb2`) in the framer so an all-zero header can never parse.
+- Define and document header-error recovery (either drop-byte-and-rescan, or "error is sticky, caller
+  must `clear()`"). Whichever is chosen, test it.
+
+**Acceptance:** an exhaustive test takes a stream of 3 padded packets (mixed flags, one > 64 bytes) and
+feeds it split at every possible 1-split and 2-split point; the framer yields exactly the 3 packets,
+no extras, no leftover bytes. Bad-header recovery behaviour has its own test.
+
+### [x] P0.2 Make the TLS data phase self-recovering  — [CONFIRMED + STATIC]
+
+**Files:** `src/tls.rs` (`GoodixTlsSession::decrypt_record`), `src/capture.rs` (`capture_raw_frame`),
+`src/ffi.rs` (`goodix_533c_capture`), `libfprint/goodix533c.c`
+
+**Problem.**
+1. `decrypt_record` appends to `self.rx_buf` and returns `Ok(vec![])` when the record is incomplete.
+   `capture_raw_frame` turns that into `InvalidImagePayload(0)`, but the partial record stays buffered, so
+   the next frame is appended behind it. **[CONFIRMED]** probe: partial record → `Ok(0)`; next complete
+   record → `RecordAuthFailed`; retry → `unsupported TLS record content type 137`. Permanent.
+2. **[STATIC/HW]** The host advances `client_seq` only after a record authenticates. If the MCU
+   encrypted a frame the host failed to authenticate (short read, error), the counters are permanently
+   out of step and every later frame fails. Confirm on hardware whether the MCU sequence is per record.
+3. On any capture error the FFI calls `usb.empty_buffer()` but never resets TLS state. The libfprint
+   worker then exits; the next `AWAIT_FINGER_ON` repeats the same failing capture. Only reopening the
+   device (e.g. restarting `fprintd`) recovers.
+4. `capture_raw_frame` slices `tls_pack[9..]` with an undocumented, unvalidated 9-byte prefix.
+
+**Do:**
+- Add `decrypt_frame(&mut self, payload: &[u8])` for the data phase: exactly one complete record, no
+  leftover, buffer cleared on every error. Stop using a persistent `rx_buf` for data frames (each `0xb2`
+  pack is one self-contained frame).
+- Add a `poisoned` state on the session. After a capture/decrypt error, either transparently re-run
+  `reset_sensor` + `GoodixTlsSession::connect` + `calibrate`, or return a distinct
+  `GOODIX_533C_ERR_SESSION` code that makes the libfprint driver reopen the handle. Pick one, document it.
+- Decode and validate the 9-byte prefix in `capture_raw_frame` (document its fields in `notes/protocol.md`;
+  [HW] capture a few real prefixes to learn them).
+
+**Acceptance:** tests — (a) partial record → `Err`, never `Ok(empty)`; (b) after an injected dropped
+frame the next `capture` call either succeeds after re-handshake or returns the dedicated error
+deterministically; (c) a scripted mock with an MCU-side TLS client (see P2.1) demonstrates recovery.
+
+### [x] P0.3 Validate FDT events and replies  — [STATIC]
+
+**Files:** `src/usb.rs` (`poll_fdt_event`, `send_command`, `fdt_down`), `src/capture.rs`
+(`calibrate`, `wait_and_capture_finger`, `generate_fdt_base`), `src/ffi.rs` (`goodix_533c_capture`,
+`goodix_533c_wait_finger_up`, `open_with_usb`)
+
+**Problems:**
+- `poll_fdt_event` returns the payload of *whatever* MCU message arrives first. It never checks that the
+  command is the armed one (`0x32`/`0x34`) or that it is not a stray `0xb0` ACK.
+- `goodix_533c_capture` only uses the 24-byte `fdt_data`; it never looks at `irq_status`/`touch_flag`
+  (bytes 0..4 of the 28-byte reply that AGENTS.md documents). `wait_and_capture_finger` discards the
+  reply entirely (`let _ = usb.fdt_down(..)`). Any message therefore counts as "finger down".
+- `calibrate` ignores a short manual-FDT reply (`< 28` bytes) and continues with `fdt_base_down` /
+  `fdt_base_manual` still all zeros, then arms FDT with zero thresholds. `generate_fdt_base` silently
+  zero-fills short input. In the FFI capture a short event silently falls back to the calibrated base.
+- `send_command` does not check that the data reply's command matches the request.
+- `open_with_usb` ignores the `(bool, Option<u16>)` from `reset_sensor` (a `false` "reset failed" is dropped).
+
+**Do:** add typed errors (`InvalidFdtReply { expected, actual }`, `UnexpectedEvent { expected_cmd, actual_cmd }`,
+`ResetFailed`); require exact 28-byte reply lengths; check the event command; [HW] record what
+`touch_flag`/`irq_status` look like for down vs up on a real device, document them in
+`notes/protocol.md`, then assert on them; fail `calibrate` on a short reply; propagate `reset_sensor` failure.
+
+**Acceptance:** mock-transport tests for each malformed case (wrong command, short reply, ACK instead of
+event, `touch_flag` not set) return the typed error and never proceed to image capture.
+
+### [x] P0.4 Make the C ABI error code truthful  — [CONFIRMED]
 
 **Files:** `src/ffi.rs`, `include/goodix_533c.h`
 
-- Keep all unsafe operations in small documented blocks with explicit safety invariants.
-- Consider a small internal wrapper for validated non-null pointers and output slices.
-- Ensure no panic can cross the C ABI; retain `catch_unwind` around exported operations.
-- Add a test that every exported function clears or sets last-error consistently.
-- Review the `close` behavior: it catches panics, but callers must still never double-close or
-  pass a fabricated pointer.
+**Problem.** `set_last_error()` hard-codes `GOODIX_533C_ERR_CAPTURE`. Paths that return a different
+status leave a wrong `goodix_533c_last_error_code()`: capture timeout (returns `ERR_TIMEOUT`), finger-up
+timeout, `goodix_533c_wait_finger_up(NULL, ..)` (returns `ERR_INVALID_ARG`), and every panic path
+(returns `ERR_PANIC`). **[CONFIRMED]** probe: `wait_finger_up(NULL)` returns `-1` while
+`last_error_code()` is `-6`. The header promises the code of the most recent call.
 
-**Acceptance:** unsafe blocks have local safety comments and the header accurately documents
-what the implementation can and cannot guarantee.
+**Do:** delete `set_last_error`; route every return through one helper `fail(code, msg) -> i32`; wrap each
+exported function in a common `ffi_call(name, || -> i32)` that clears the error, catches panics and sets
+`ERR_PANIC`. Add `ERR_SESSION` if P0.2 needs it, and a separate `ERR_ACCESS` for permission-denied opens
+(currently folded into `ERR_USB`). Guard `out_len > isize::MAX` before `slice::from_raw_parts_mut` in
+`goodix_533c_firmware_version`.
 
----
-
-## P2 — CI and project quality
-
-### [x] P2.6 Add focused CI matrix and package checks
-
-**Files:** `.github/workflows/ci.yml`, `.github/workflows/security.yml`
-
-- Add a Rust MSRV job for 1.88 and a stable job.
-- Add `cargo test --locked`, `cargo fmt --check`, and strict Clippy to the required checks.
-- Add C header compile/link smoke test.
-- Inspect built ELF dynamic dependencies and package contents.
-- Build amd64 packages at minimum; add arm64 only after multiarch packaging is fixed.
-- Add a pinned libfprint build job that validates the patched driver is actually included.
-- Keep secret scanning and vulnerability scanning; consider `cargo audit`/`cargo deny` with
-  an explicit policy and reviewed exceptions rather than blindly failing on every advisory.
-
-**Acceptance:** CI proves Rust, C ABI, package layout, and pinned libfprint build integrity.
-
-### [x] P2.7 Expand mock transport at subsystem boundaries
-
-**Files:** `tests/mock_transport.rs`, `src/usb.rs`, `src/capture.rs`, `src/tls.rs`
-
-- Current mock integration coverage exercises only PSK hash verification. Add only the
-  transport behavior required by P0/P1 tasks and a small set of capture-state tests.
-- Consider splitting the trait into protocol transport and raw byte transport so framing can
-  be tested without physical USB.
-- Add scripted responses for ACK/data sequencing, FDT down/up, capture payload, and failure
-  injection.
-- Keep test fixtures synthetic or sanitized; do not commit private biometric captures.
-
-**Acceptance:** critical state transitions and recovery paths are reproducible without hardware.
-
-### [x] P2.8 Add a maintainable support/validation matrix
-
-**Files:** `README.md`, `notes/`, `.github/`
-
-- Document tested OS, kernel, architecture, device model, USB PID, firmware, Rust version,
-  libfprint revision, and the exact tested enrollment/verification flow.
-- Separate `verified`, `build-tested`, `untested`, and `unsupported` statuses.
-- Clarify that successful build of a Debian libfprint tarball is not equivalent to live
-  Debian hardware validation.
-- Add a hardware smoke-test checklist for maintainers: probe, info, TLS, calibration,
-  repeated finger down/up, enrollment, verify, daemon restart, suspend/resume, lock/unlock.
-- Include expected safe behavior when the device is unplugged during each stage.
-
-**Acceptance:** users can tell exactly what has been tested and what remains experimental.
+**Acceptance:** a table-driven test asserts `return == last_error_code()` for every error path that can be
+hit without hardware (null args, short buffers), and the C smoke test in CI asserts the same.
 
 ---
 
-## Recommended execution order
+## P1 — Lifecycle, security, packaging
 
-1. P0.1 USB persistent receive buffer.
-2. P0.2 Bounded framing and absolute deadlines.
-3. P0.3 ACK validation and required response validation.
-4. P0.4 Restrict supported PIDs to verified hardware.
-5. P1.1 TLS parser/state-machine validation.
-6. P1.2 CBC validation and P1.3 secret zeroization.
-7. P1.5–P1.8 FFI/libfprint contract and lifecycle.
-8. P1.9–P1.12 packaging and release integrity.
-9. P2.1–P2.8 capture quality, diagnostics, focused CI, and documentation.
+### [x] P1.1 Fix libfprint driver lifecycle (`libfprint/goodix533c.c`)  — [STATIC; HW checklist pending]
 
-## Review limitations / items requiring hardware
+- **Stale delivery race.** `deliver_capture_idle` decides whether to drop a result by reading
+  `stop_requested` *at delivery time*. `dev_change_state(AWAIT_FINGER_ON)` joins the worker (sets
+  `stop_requested = 1`) and immediately resets it to 0, so an idle callback queued by the previous
+  capture and not yet run will now deliver the old image/error into the new state. Fix with a generation
+  counter stored in `CaptureResult` and compared at delivery (or remove the pending `GSource` on join).
+- **Finger-up wait can fall through.** The worker waits at most 6×500 ms for finger-up, ignores
+  non-timeout errors, then proceeds to capture even if the finger is still down; the same press can
+  immediately trigger another capture (duplicate enroll stage). Keep waiting while `!stop_requested`,
+  and handle error codes.
+- **Docs vs code.** AGENTS.md, README and CHANGELOG say `AWAIT_FINGER_OFF` is implemented via
+  `goodix_533c_wait_finger_up`. The driver handles only `AWAIT_FINGER_ON` and `INACTIVE`, and reports
+  `finger_status(FALSE)` immediately after `image_captured`. Either implement `AWAIT_FINGER_OFF`
+  properly (report finger-off only after `wait_finger_up` succeeds) or correct the docs.
+- **Blocking join on the main context.** `join_capture_thread` can block the GLib main loop for the
+  worker's remaining latency (500 ms poll + 150 ms settle sleep + up to 3 s image read). Add
+  `goodix_533c_cancel(handle)` (cancel pending nusb transfers) or use short poll slices.
+- **Verify, don't assume:** `img->flags = FPI_IMAGE_PARTIAL` on a full press-sensor frame (check what it does
+  in the pinned libfprint); `bz3_threshold = 12` (libfprint's image-device default is 40 in versions I know —
+  confirm in the pinned source) trades a lower false-reject rate for a higher false-accept rate on a
+  108×88 sensor that gates `sudo`/lock screen; `ppmm = 19.685` assumes the 2× upscale yields "500 dpi",
+  i.e. a native ~250 dpi — document where that number comes from.
+- **Acceptance:** [HW] scripted checklist, run 50×: enroll (5 stages), verify, cancel mid-wait, rapid
+  activate/deactivate, `fprintd` restart; no stale or duplicate captures, no stuck daemon, close < 1 s.
+  Document measured FRR/FAR for the chosen threshold (even a small impostor sample is better than none).
 
-- No physical `27c6:533c` device was attached to this review environment.
-- Live finger-down/up timing, USB endpoint behavior, suspend/resume, and actual image quality
-  cannot be confirmed from static source inspection.
-- The supplied archive does not establish that the additional three PIDs behave identically.
-- The local environment denied execution of `cargo`, so the test, Clippy, and formatting
-  status remains unverified. Run the repository's `make check` and package builds after
-  addressing the highest-priority issues.
+### [x] P1.2 Stop shadowing the distro libfprint unsafely  — [STATIC; ldconfig order needs HW check]
+
+**Files:** `packaging/goodix-533c-driver.spec`, `Makefile`, `README.md`, `packaging/Dockerfile.libfprint-*`
+
+- The RPM installs a full upstream-commit `libfprint-2.so.2.0.0` (pinned `e7d5dff…`) under
+  `/usr/lib64/goodix-533c/` and adds an `ld.so.conf.d` entry, with `Requires: libfprint` unversioned and
+  the private copy hidden from `Provides`. Fedora's libfprint security/ABI updates are then silently
+  shadowed by the pinned copy. Which `libfprint-2.so.2` `fprintd` loads depends on `ldconfig` ordering —
+  verify with `ldconfig -p | grep libfprint-2` and `/proc/$(pidof fprintd)/maps` and add that check to the
+  smoke checklist.
+  **Do:** make `Requires: libfprint = <exact NVR>` (or `Conflicts` on newer), add a CI job that fails when
+  the pinned commit/version differs from the distro's current libfprint, print a `%posttrans` notice, and
+  document the trade-off. Evaluate the better long-term options: upstream the driver to libfprint, or a
+  TOD-style out-of-tree module, so the whole library need not be replaced.
+- The Debian tarball replaces `libfprint-2.so.2.0.0` with a library built from a v1.94.100-era commit on a
+  Bookworm system whose `fprintd` was built against a different libfprint. Unvalidated ABI mix. Build against
+  the distro's own libfprint source version or mark the artifact experimental.
+- `make install-libfprint-fedora` backs up to `/var/tmp` (subject to tmpfiles cleanup), only if no backup
+  exists. After a distro libfprint upgrade, `uninstall-libfprint-fedora` restores the **older** library
+  (a silent downgrade). It also overwrites RPM-owned files. README's `excludepkgs=libfprint` workaround
+  blocks libfprint security updates entirely.
+  **Do:** refuse to run if the RPM is installed, back up under `/var/lib/goodix-533c/` keyed by package
+  version, restore only if the backup matches the currently-installed distro version, otherwise
+  `dnf reinstall libfprint`. Or delete these targets and point to the RPM.
+- Spec scriptlets swallow every failure (`|| :`), including `semodule -i`. Keep optional tooling optional
+  but log a visible warning and verify `semodule -l | grep goodix533c_fprintd`.
+
+**Acceptance:** container test that installs stock libfprint, then the RPM, then upgrades stock libfprint,
+and asserts the packaging either blocks the upgrade or rebuilds/flags the override.
+
+### [x] P1.3 Write the device-trust model and tighten access  — [STATIC; `removable` attr needs HW]
+
+**Files:** `udev/60-goodix-533c.rules`, `src/lib.rs`, `src/usb.rs`, README/notes
+
+- Facts: the PSK is public (all zeros); `verify_default_psk` only checks a hash the *device itself*
+  reports; matching happens on the host in libfprint. A USB gadget that claims `27c6:533c` and answers
+  the handshake would be bound by the driver and can feed chosen images into `fprintd-verify` → PAM.
+- `TAG+="uaccess"` lets any process in the active local session open the sensor directly (raw biometric
+  images, and any opcode a malicious process cares to send), bypassing `fprintd`/polkit. `fprintd` runs as
+  root and does not need it; only the CLI does.
+- **Do:** add a "Threat model" section (what an attacker with physical USB access, or a local user process,
+  can do; what the all-zero PSK does and does not protect). Split the udev rule: the main package keeps
+  only `ATTR{power/control}="auto"`; the CLI/dev package ships an opt-in `uaccess` rule. [HW] check
+  whether sysfs `removable` is `fixed` for the built-in XPS 9500 sensor; if reliable, require it (udev
+  `ATTR{removable}` match and/or a driver-side check) and document that ACPI quality varies by laptop.
+- **Acceptance:** documented model; unprivileged session process can no longer open the device on a default
+  RPM install (test with a plain user shell); `fprintd` enroll/verify still works.
+
+### [x] P1.4 Enforce the opcode safety rule in code and fix AGENTS.md  — [STATIC]
+
+- `AGENTS.md` calls `0xe0`/`0xf0` "firmware update" and `0xa4` "PSK overwrite". `notes/protocol.md` says
+  `0xa4` = `MCU_ERASE_APP`, `0xe0` = `PRESET_PSK_WRITE_R`, `0xf0` = `WRITE_FIRMWARE`. The implemented
+  read opcode `0xe4` differs from the PSK-write `0xe0` by one bit. Fix AGENTS.md to match the protocol
+  note and list all three as forbidden.
+- Add an allowlist (`ALLOWED_OPCODES`) checked inside `encode_mcu_message` / `encode_mcu_usb_packet`;
+  anything else returns `ProtocolError::ForbiddenCommand(op)`. Classify the unused public constants
+  (`0x80 WRITE_SENSOR_REGISTER`, `0xc4`, `0xf6`, `0x70`) in `notes/protocol.md` as safe/unsafe/unknown and
+  remove or `pub(crate)` those not needed. Consider making `GoodixUsb::write_raw` `pub(crate)`.
+- **Acceptance:** a unit test iterates all 256 opcodes and asserts only the allowlist encodes.
+
+### [x] P1.5 Give `libgoodix_533c.so` a SONAME and ABI version  — [CONFIRMED]
+
+`readelf -d` shows no SONAME. The RPM/DEB ship an unversioned `libgoodix_533c.so` in the runtime
+package, and the patched libfprint links against it. **Do:** set `-Wl,-soname,libgoodix_533c.so.0`
+(`build.rs` with `cargo:rustc-cdylib-link-arg`), install `libgoodix_533c.so.0` plus a `-devel`/dev
+symlink, add `goodix_533c_abi_version()` and a `GOODIX_533C_ABI_VERSION` macro, make the `-Wl,-rpath`
+smoke test use the versioned name, and add a CI script that diffs `nm -D --defined-only` against the
+declarations in the header (the 12 exports match today; automate it). Also pin `panic = "unwind"`
+explicitly in `[profile.release]` with a comment, since `catch_unwind` depends on it, and assert it in CI.
+
+### [x] P1.6 Handle biometric data at rest and in memory  — [STATIC]
+
+- `write_pgm_u8/u12` use `fs::write`: default permissions (umask, usually 0644), follows symlinks,
+  overwrites silently; README examples write to `/tmp`. **Do:** `OpenOptions::create_new(true)` +
+  `mode(0o600)` + `O_NOFOLLOW`, `--force` to overwrite, and a stderr notice that the file is biometric.
+- Frames (`Vec<u16>` raw, decrypted `Vec<u8>`, normalized `Vec<u8>`, background) and the C worker's
+  `buf` are never wiped. **Do:** best-effort `Zeroizing<Vec<_>>` in Rust and `explicit_bzero` in the C
+  driver after upscale. Document that this is best-effort, not a guarantee.
+- **Acceptance:** test asserts the created file mode is `0600` and that a pre-existing symlink target is refused.
+
+### [x] P1.7 Tighten release and supply chain  — [STATIC]
+
+- `ci.yml` `release` job publishes whenever `Cargo.toml`'s version has no tag, on every push to `main`.
+  No protected environment, no hardware gate. CHANGELOG shows 15 releases (0.1.0 → 0.3.4) all dated
+  2026-12-05. **Do:** trigger releases from `v*` tags with an approval-protected environment and require
+  a "hardware validated: yes/no, device, OS, libfprint rev" line in the release notes.
+- The same pins (Fedora digest, Debian digest, libfprint commit) are repeated in three Dockerfiles and
+  hard-coded in the `BUILD_METADATA.json` heredoc in `ci.yml`; the metadata can lie about what was built.
+  **Do:** one `packaging/pins.env`, passed to builds as args and read by the metadata step; emit metadata
+  from the actual build.
+- Dependabot covers `cargo` and `github-actions` only; digests in `ARG` lines will rot. Add a scheduled
+  workflow/Renovate rule for the base images and libfprint commit.
+- `actions/checkout` is pinned at two different majors (v7.0.1 in the check job and the security workflow,
+  v4.2.2 elsewhere); normalise.
+- Add `cargo deny`/`cargo audit` with a reviewed policy (Trivy fs with `exit-code: 1` fails on any HIGH,
+  including unfixed ones).
+- Document `gh attestation verify` for users in the README.
+
+---
+
+## P2 — Quality and maintainability
+
+### [x] P2.1 Make the test suite exercise the risky paths
+
+`tests/mock_transport.rs` has three PSK-hash tests. The `GoodixTransport` trait lacks `poll_fdt_event`,
+arm/up, `reset_sensor`, `read_otp`, `sleep_mode` and `empty_buffer`, and `open_with_usb`/the FFI state
+machine take the concrete `GoodixUsb`, so none of `fdt_down_armed`/`fdt_up_armed` is testable.
+- Introduce a trait (or generic) covering the whole device surface and make `Goodix533cHandle` use it.
+- Build a `ScriptedTransport` that replays *byte-level* bulk-IN transfers into a real `PackStream` and
+  includes an MCU-side TLS client (move `run_loopback_handshake`/`TestClient` out of `tls.rs` into
+  `tests/common`). Inject: split transfers, late padding, a dropped frame, a stray ACK, short/garbled FDT
+  replies, partial TLS records. Drive `connect`, `calibrate`, `capture_raw_frame`, and the FFI capture loop.
+- Known-answer vectors from an independent implementation for AES-CBC record encryption, record HMAC and
+  Finished `verify_data` (e.g. generate once with OpenSSL `s_server -psk` against a recorded transcript and
+  check in the sanitized bytes). The current "RFC 5246 vector" comment is wrong — RFC 5246 contains no PRF
+  test vectors; the vector used is the widely circulated TLS 1.2 PRF-SHA256 vector. Re-cite its source.
+- Add `cargo-fuzz` targets in an isolated `fuzz/` directory (so MSRV is unaffected): `PackStream`,
+  `take_tls_record`, `handle_client_hello`, `decode_mcu_message`, `decrypt_tls_record`, `normalize_with_background`.
+- **Acceptance:** each P0 task has at least one test that fails on the 0.3.4 code.
+
+### [x] P2.2 Fix doc drift and settle provenance
+
+- `notes/protocol.md` is stale: it still says "host drives OpenSSL server state machine" and gives an
+  OpenSSL cipher string; describes pre-`PackStream` read reassembly; says FDT is "1-byte op + 24-byte
+  base" while the code (and AGENTS.md) use a 26-byte `[op, 0x01, base]` request and 28-byte reply; omits
+  the 9-byte prefix on `0xb2` packs. Make `protocol.md` authoritative and have AGENTS.md link to it.
+- The project calls itself "clean-room" (README, AGENTS.md, protocol.md), but `notes/binary-analysis.md`
+  records symbol names and log strings pulled from the vendor `.so`. That is not what clean-room usually
+  means. Owner decision: reword the claim to match reality, or document the real provenance. Also state
+  where `DEFAULT_CONFIG` (256-byte register table) came from. (`OTP_HASH_TABLE` is the standard CRC-8,
+  poly 0x07; generate or cite it.) This is a documentation/licensing hygiene point, not legal advice.
+- README says the sensor is "found in the Dell XPS 15 9500 and related Dell laptops"; the validation matrix
+  verifies only the XPS 15 9500. Limit the claim to what is verified.
+
+### [x] P2.3 Capture-pipeline and code hygiene
+
+- `calibrate()` spends a frame (and open-time latency) capturing a background at `dac_l`, but
+  `normalize_with_background` ignores it for 108×88 frames, and the name/signature imply otherwise.
+  [HW] A/B test; then either use it or remove the capture and rename the function.
+- `std::thread::sleep(150ms)` is duplicated in `ffi.rs` and `wait_and_capture_finger`; unify and make
+  it interruptible (see P1.1).
+- `empty_buffer()` loops until a read fails with no cap; bound it by count/time. `nop()` swallows all
+  errors. CLI failure paths call `process::exit` without `sleep_mode()`, leaving the sensor armed.
+- `hmac_sha256` uses `unreachable!` (violates the stated zero-panic rule); return a `Result`.
+  `wrap_tls_record` truncates with `as u16`; use `try_from`.
+- `Cargo.toml` `[package.metadata.deb]` hard-codes `usr/lib/x86_64-linux-gnu` and
+  `[package.metadata.generate-rpm]` duplicates the spec; neither is used by the Dockerfiles. Delete or wire up.
+- `packaging/Dockerfile.rpm` and `Dockerfile.libfprint-fedora` still install `openssl-devel` with a comment
+  claiming libfprint needs it. libfprint 1.94 uses NSS; remove it and confirm the container build [needs container].
+- `libfprint/patch-libfprint.py` relies on `assert` (stripped by `python -O`), replaces the first
+  `deps = [` it finds, and does not verify the libfprint version. Fail closed with explicit checks and
+  assert the project version in `meson.build`.
+
+### [x] P2.4 TLS hardening nits (low risk: the peer is a local USB device)
+
+Add one overall handshake deadline (today up to 8 packs × 2 s per record); decide and document that the
+PSK identity and ClientHello extensions are intentionally ignored; zeroize PRF intermediates and the
+by-value `psk` copies; name the 10 ms post-Finished sleep as a documented constant; document that
+`decrypt_tls_record` timing depends on the claimed padding length; derive `cipher_info()` instead of
+returning a literal. Existing tests already cover constant-time-ish CBC behaviour, replay and sequence
+handling — keep them.
+
+### [x] P2.5 CI gaps
+
+- The MSRV job only runs `cargo check`; run `cargo test` and `clippy` on 1.88.0 too (1.88 passes today, so
+  this just prevents regressions at the API boundary).
+- Compile `libfprint/goodix533c.c` with `-Wall -Wextra -Werror` plus `cppcheck`/`scan-build` in the container job.
+- Run the C smoke test under `-fsanitize=address,undefined`.
+- Add the exports-vs-header diff (P1.5), the panic-strategy assertion, and `cargo deny`.
+
+---
+
+## Status of the previous review (0.3.1 `todo.md`; all items were ticked)
+
+| Prior item | Reality at 0.3.4 |
+| --- | --- |
+| P0.1 persistent buffering, P0.2 bounds/deadlines, P0.3 ACK checks, P0.4 PID restriction | Implemented, but P0.1 has the padding bug above |
+| P1.1 TLS parsing | Mostly done; no overall deadline, PSK identity unchecked |
+| P1.2 CBC validation, P1.3 zeroize | Done well (constant-time-style padding/MAC, `ZeroizeOnDrop`) |
+| P1.4 TLS tests | Partial: PRF and premaster vectors only; no AES-CBC/HMAC/Finished KATs, no malformed-ClientHello tests |
+| P1.5 open_ex / error codes | `open_ex` done; `last_error_code` inconsistent (P0.4) |
+| P1.6 ABI docs | Done (header contract is good) |
+| P1.7 libfprint lifecycle | **Not done** (P1.1) |
+| P1.8 pin libfprint | Commit pinned; patcher still brittle (P2.3) |
+| P1.9 Debian multiarch | Done in Dockerfiles; `Cargo.toml` metadata still x86_64-only |
+| P1.10 OpenSSL cleanup | README fixed; Dockerfiles and `protocol.md` still reference it |
+| P1.11 safe install/uninstall | **Not done** (P1.2) |
+| P1.12 reproducible release | Digests/SBOM/attestations added; process gaps remain (P1.7) |
+| P2.1 image docs | Done |
+| P2.2 validate capture data | Partial: payload length checked; FDT silent fallback remains (P0.3) |
+| P2.3 diagnostics | `--verbose` works; restrictive file permissions **not done** (P1.6) |
+| P2.7 expand mock tests | **Not done**: still 3 PSK tests (P2.1) |
+| P2.8 validation matrix | README matrix exists; no maintainer smoke checklist file |
+
+## Verified good — do not regress
+
+- fmt, clippy `-D warnings`, tests and MSRV 1.88 check all pass.
+- No `unsafe` outside `src/ffi.rs`; no `unwrap`/`expect`/`panic!` in non-test code (one `unreachable!`, P2.3).
+- `GOODIX_*` exports match the header (12/12); every exported function catches panics and null-checks.
+- The `0xe4` PSK-read path is read-only and gated by the factory-hash check; no write opcodes are encoded anywhere.
+- CBC padding/MAC verification computes the MAC unconditionally and returns a single error; sequence numbers
+  advance only after authentication (tested).
+- Workflow actions are pinned by SHA; container bases pinned by digest; SBOM and provenance are published.
+
+## Suggested order
+
+1. P0.1 → P0.2 → P0.3 → P0.4 (each with its failing-first regression test).
+2. P2.1 scaffolding (scripted transport) in parallel, since it is how P0.2/P0.3 get tested.
+3. P1.4, P1.5 (small, mechanical, unblock packaging).
+4. P1.1 and P1.6, then validate on hardware.
+5. P1.2, P1.3, P1.7 (packaging, trust model, release process).
+6. Remaining P2 items.
+
+## Needs a physical `27c6:533c` (do not guess)
+
+- What `irq_status`/`touch_flag` look like for finger-down vs finger-up (P0.3).
+- The 9-byte prefix on `0xb2` image packs, and whether the MCU's TLS record sequence advances per frame (P0.2).
+- Whether bulk-IN transfers arrive padded, coalesced or split in practice (P0.1).
+- Real FAR/FRR for `bz3_threshold = 12`, and the native pixel pitch behind `ppmm` (P1.1).
+- Whether `removable` reads `fixed` for the internal sensor (P1.3).
+- Whether the background frame helps normalization at all (P2.3).
+- Which `libfprint-2.so.2` `fprintd` actually loads after an RPM install (P1.2).

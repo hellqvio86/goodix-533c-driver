@@ -16,8 +16,6 @@ pub const CMD_MCU_SWITCH_TO_FDT_DOWN: u8 = 0x32;
 pub const CMD_MCU_SWITCH_TO_FDT_UP: u8 = 0x34;
 pub const CMD_MCU_SWITCH_TO_FDT_MODE: u8 = 0x36;
 pub const CMD_MCU_SWITCH_TO_SLEEP_MODE: u8 = 0x60;
-pub const CMD_MCU_SWITCH_TO_IDLE_MODE: u8 = 0x70;
-pub const CMD_WRITE_SENSOR_REGISTER: u8 = 0x80;
 pub const CMD_READ_SENSOR_REGISTER: u8 = 0x82;
 pub const CMD_UPLOAD_CONFIG_MCU: u8 = 0x90;
 pub const CMD_RESET: u8 = 0xa2;
@@ -25,24 +23,72 @@ pub const CMD_READ_OTP: u8 = 0xa6;
 pub const CMD_FIRMWARE_VERSION: u8 = 0xa8;
 pub const CMD_QUERY_MCU_STATE: u8 = 0xae;
 pub const CMD_ACK: u8 = 0xb0;
-pub const CMD_SET_DRV_STATE: u8 = 0xc4;
 pub const CMD_REQUEST_TLS_CONNECTION: u8 = 0xd0;
-pub const CMD_TLS_SUCCESSFULLY_ESTABLISHED: u8 = 0xd4;
 pub const CMD_PRESET_PSK_READ_R: u8 = 0xe4;
-pub const CMD_GET_IAP_VERSION: u8 = 0xf6;
+
+/// Strictly allowlisted MCU command opcodes that this driver is permitted to encode/send.
+/// Flash/firmware/PSK-write opcodes (`0xa4` MCU_ERASE_APP, `0xe0` PRESET_PSK_WRITE_R,
+/// `0xf0` WRITE_FIRMWARE, `0x80` WRITE_SENSOR_REGISTER) are intentionally excluded.
+pub const ALLOWED_OPCODES: &[u8] = &[
+    CMD_NOP,
+    CMD_MCU_GET_IMAGE,
+    CMD_MCU_SWITCH_TO_FDT_DOWN,
+    CMD_MCU_SWITCH_TO_FDT_UP,
+    CMD_MCU_SWITCH_TO_FDT_MODE,
+    CMD_MCU_SWITCH_TO_SLEEP_MODE,
+    CMD_READ_SENSOR_REGISTER,
+    CMD_UPLOAD_CONFIG_MCU,
+    CMD_RESET,
+    CMD_READ_OTP,
+    CMD_FIRMWARE_VERSION,
+    CMD_QUERY_MCU_STATE,
+    CMD_REQUEST_TLS_CONNECTION,
+    CMD_PRESET_PSK_READ_R,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
-    Truncated { expected: usize, actual: usize },
-    InvalidPackChecksum { expected: u8, actual: u8 },
-    UnexpectedFlags { expected: u8, actual: u8 },
+    Truncated {
+        expected: usize,
+        actual: usize,
+    },
+    InvalidPackFlags(u8),
+    InvalidPackChecksum {
+        expected: u8,
+        actual: u8,
+    },
+    UnexpectedFlags {
+        expected: u8,
+        actual: u8,
+    },
     InvalidMessageLength(u16),
-    InvalidMessageChecksum { expected: u8, actual: u8 },
-    UnexpectedCommand { expected: u8, actual: u8 },
+    InvalidMessageChecksum {
+        expected: u8,
+        actual: u8,
+    },
+    UnexpectedCommand {
+        expected: u8,
+        actual: u8,
+    },
     InvalidAck(Vec<u8>),
     PayloadTooLarge(usize),
-    OversizedPack { max: usize, actual: usize },
-    MissingReply { command: u8 },
+    OversizedPack {
+        max: usize,
+        actual: usize,
+    },
+    MissingReply {
+        command: u8,
+    },
+    InvalidFdtReply {
+        expected_len: usize,
+        actual_len: usize,
+    },
+    UnexpectedEvent {
+        expected_cmd: u8,
+        actual_cmd: u8,
+    },
+    ForbiddenCommand(u8),
+    ResetFailed,
 }
 
 impl fmt::Display for ProtocolError {
@@ -53,6 +99,9 @@ impl fmt::Display for ProtocolError {
                     f,
                     "truncated packet: expected at least {expected} bytes, got {actual}"
                 )
+            }
+            Self::InvalidPackFlags(flags) => {
+                write!(f, "invalid message pack flags: 0x{flags:02x}")
             }
             Self::InvalidPackChecksum { expected, actual } => {
                 write!(
@@ -93,6 +142,31 @@ impl fmt::Display for ProtocolError {
                     "missing required response payload for command 0x{command:02x}"
                 )
             }
+            Self::InvalidFdtReply {
+                expected_len,
+                actual_len,
+            } => {
+                write!(
+                    f,
+                    "invalid FDT reply length: expected {expected_len} bytes, got {actual_len}"
+                )
+            }
+            Self::UnexpectedEvent {
+                expected_cmd,
+                actual_cmd,
+            } => {
+                write!(
+                    f,
+                    "unexpected MCU event command: expected 0x{expected_cmd:02x}, got 0x{actual_cmd:02x}"
+                )
+            }
+            Self::ForbiddenCommand(cmd) => {
+                write!(
+                    f,
+                    "forbidden MCU opcode 0x{cmd:02x} (not in ALLOWED_OPCODES)"
+                )
+            }
+            Self::ResetFailed => write!(f, "sensor reset failed"),
         }
     }
 }
@@ -133,6 +207,13 @@ pub fn encode_message_pack(flags: u8, payload: &[u8]) -> Result<Vec<u8>, Protoco
     Ok(out)
 }
 
+fn is_valid_pack_flags(flags: u8) -> bool {
+    matches!(
+        flags,
+        FLAGS_MESSAGE_PROTOCOL | FLAGS_TLS_HANDSHAKE | FLAGS_TLS_DATA
+    )
+}
+
 /// Decode an outer Goodix message pack from raw USB bytes.
 pub fn decode_message_pack(data: &[u8]) -> Result<MessagePack, ProtocolError> {
     if data.len() < 4 {
@@ -143,6 +224,9 @@ pub fn decode_message_pack(data: &[u8]) -> Result<MessagePack, ProtocolError> {
     }
 
     let flags = data[0];
+    if !is_valid_pack_flags(flags) {
+        return Err(ProtocolError::InvalidPackFlags(flags));
+    }
     let expected_sum = data[0].wrapping_add(data[1]).wrapping_add(data[2]);
     if data[3] != expected_sum {
         return Err(ProtocolError::InvalidPackChecksum {
@@ -173,11 +257,15 @@ pub fn decode_message_pack(data: &[u8]) -> Result<MessagePack, ProtocolError> {
 }
 
 /// Encode an inner MCU message (`[cmd, (len+1)_lo, (len+1)_hi, payload..., checksum]`).
+/// Rejects any opcode not in `ALLOWED_OPCODES`.
 pub fn encode_mcu_message(
     command: u8,
     payload: &[u8],
     use_checksum: bool,
 ) -> Result<Vec<u8>, ProtocolError> {
+    if !ALLOWED_OPCODES.contains(&command) {
+        return Err(ProtocolError::ForbiddenCommand(command));
+    }
     let len_plus_1 = u16::try_from(payload.len().saturating_add(1))
         .map_err(|_| ProtocolError::PayloadTooLarge(payload.len()))?;
     let [len_lo, len_hi] = len_plus_1.to_le_bytes();
@@ -292,58 +380,101 @@ pub fn verify_ack_message(msg: &McuMessage, expected_command: u8) -> Result<Ack,
 
 /// Persistent USB receive stream framer that reassembles split transfers and retains
 /// trailing bytes belonging to subsequent packets.
+///
+/// Header errors (`InvalidPackFlags`, `InvalidPackChecksum`, `OversizedPack`) are sticky:
+/// subsequent `try_take_pack()` calls return the same error until `clear()` is called.
 #[derive(Debug, Default)]
 pub struct PackStream {
     buf: Vec<u8>,
+    pad_owed: usize,
+    sticky_error: Option<ProtocolError>,
 }
 
 impl PackStream {
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self {
+            buf: Vec::new(),
+            pad_owed: 0,
+            sticky_error: None,
+        }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
+        self.consume_pending_padding();
     }
 
-    /// Explicitly discard all buffered bytes (used only on destructive desync recovery).
+    /// Explicitly discard all buffered bytes, pending padding state, and any sticky error.
     pub fn clear(&mut self) {
         self.buf.clear();
+        self.pad_owed = 0;
+        self.sticky_error = None;
     }
 
     pub fn buffered_len(&self) -> usize {
         self.buf.len()
     }
 
+    fn consume_pending_padding(&mut self) {
+        if self.pad_owed == 0 || self.buf.is_empty() {
+            return;
+        }
+        let limit = self.pad_owed.min(self.buf.len());
+        let zero_len = self.buf[..limit].iter().take_while(|&&b| b == 0).count();
+        if zero_len > 0 {
+            self.buf.drain(..zero_len);
+        }
+        if zero_len < limit {
+            // Encountered a non-zero byte (start of the next unpadded packet).
+            self.pad_owed = 0;
+        } else {
+            self.pad_owed -= zero_len;
+        }
+    }
+
     /// Attempt to extract one complete outer `MessagePack` from the stream buffer.
     ///
     /// - Returns `Ok(None)` when more USB bytes are needed.
-    /// - Returns `Err(InvalidPackChecksum | OversizedPack)` immediately once the 4-byte
-    ///   header is available, without allocating or waiting for invalid lengths.
-    /// - Retains any trailing bytes belonging to a following packet, while stripping
-    ///   Goodix's trailing zero-padding up to the 64-byte USB chunk boundary when present.
+    /// - Returns `Err(InvalidPackFlags | InvalidPackChecksum | OversizedPack)` immediately once
+    ///   the 4-byte header is available, without allocating or waiting for invalid lengths.
+    ///   Header errors are sticky until `clear()` is called.
+    /// - Retains any trailing bytes belonging to a following packet, while tracking and stripping
+    ///   Goodix's trailing zero-padding up to the 64-byte USB chunk boundary even across splits.
     pub fn try_take_pack(&mut self) -> Result<Option<MessagePack>, ProtocolError> {
+        if let Some(err) = &self.sticky_error {
+            return Err(err.clone());
+        }
+        self.consume_pending_padding();
         if self.buf.len() < 4 {
             return Ok(None);
         }
 
         let flags = self.buf[0];
+        if !is_valid_pack_flags(flags) {
+            let err = ProtocolError::InvalidPackFlags(flags);
+            self.sticky_error = Some(err.clone());
+            return Err(err);
+        }
         let expected_sum = self.buf[0]
             .wrapping_add(self.buf[1])
             .wrapping_add(self.buf[2]);
         if self.buf[3] != expected_sum {
-            return Err(ProtocolError::InvalidPackChecksum {
+            let err = ProtocolError::InvalidPackChecksum {
                 expected: expected_sum,
                 actual: self.buf[3],
-            });
+            };
+            self.sticky_error = Some(err.clone());
+            return Err(err);
         }
 
         let length = u16::from_le_bytes([self.buf[1], self.buf[2]]) as usize;
         if length > MAX_OUTER_PAYLOAD {
-            return Err(ProtocolError::OversizedPack {
+            let err = ProtocolError::OversizedPack {
                 max: MAX_OUTER_PAYLOAD,
                 actual: length,
-            });
+            };
+            self.sticky_error = Some(err.clone());
+            return Err(err);
         }
 
         let total = 4 + length;
@@ -352,19 +483,11 @@ impl PackStream {
         }
 
         let payload = self.buf[4..total].to_vec();
+        self.buf.drain(..total);
 
-        // Goodix USB bulk-IN transfers pad each outer pack with 0x00 bytes to a 64-byte
-        // chunk boundary. Consume that zero padding if present, while preserving any
-        // immediately following non-zero packet bytes.
-        let padded_total = total.div_ceil(USB_CHUNK_SIZE) * USB_CHUNK_SIZE;
-        let consume = if self.buf.len() >= padded_total
-            && self.buf[total..padded_total].iter().all(|&b| b == 0)
-        {
-            padded_total
-        } else {
-            total
-        };
-        self.buf.drain(..consume);
+        let rem = total % USB_CHUNK_SIZE;
+        self.pad_owed = if rem == 0 { 0 } else { USB_CHUNK_SIZE - rem };
+        self.consume_pending_padding();
 
         Ok(Some(MessagePack { flags, payload }))
     }
@@ -597,5 +720,141 @@ mod tests {
             s.try_take_pack(),
             Err(ProtocolError::InvalidPackChecksum { .. })
         ));
+    }
+
+    #[test]
+    fn late_padding_must_not_produce_phantom_pack() {
+        let p1 = encode_message_pack(FLAGS_MESSAGE_PROTOCOL, b"hello").unwrap();
+        let mut s = PackStream::new();
+        s.push(&p1);
+        assert_eq!(s.try_take_pack().unwrap().unwrap().payload, b"hello");
+        s.push(&vec![0u8; USB_CHUNK_SIZE - p1.len()]);
+        assert_eq!(s.try_take_pack().unwrap(), None);
+        assert_eq!(s.buffered_len(), 0);
+    }
+
+    #[test]
+    fn rejects_unknown_and_zero_pack_flags() {
+        let mut s = PackStream::new();
+        s.push(&[0x00, 0x00, 0x00, 0x00]);
+        assert!(matches!(
+            s.try_take_pack(),
+            Err(ProtocolError::InvalidPackFlags(0x00))
+        ));
+        // Sticky until clear()
+        assert!(matches!(
+            s.try_take_pack(),
+            Err(ProtocolError::InvalidPackFlags(0x00))
+        ));
+        s.clear();
+        assert_eq!(s.try_take_pack().unwrap(), None);
+    }
+
+    #[test]
+    fn bad_header_error_is_sticky_until_clear() {
+        let mut s = PackStream::new();
+        s.push(&[FLAGS_MESSAGE_PROTOCOL, 0x04, 0x00, 0xff]);
+        assert!(matches!(
+            s.try_take_pack(),
+            Err(ProtocolError::InvalidPackChecksum { .. })
+        ));
+        let valid = encode_message_pack(FLAGS_MESSAGE_PROTOCOL, b"ok").unwrap();
+        s.push(&valid);
+        assert!(matches!(
+            s.try_take_pack(),
+            Err(ProtocolError::InvalidPackChecksum { .. })
+        ));
+        s.clear();
+        s.push(&valid);
+        assert_eq!(s.try_take_pack().unwrap().unwrap().payload, b"ok");
+    }
+
+    #[test]
+    fn exhaustive_split_three_padded_packs() {
+        fn pad64(mut v: Vec<u8>) -> Vec<u8> {
+            let rem = v.len() % USB_CHUNK_SIZE;
+            if rem != 0 {
+                v.resize(v.len() + (USB_CHUNK_SIZE - rem), 0);
+            }
+            v
+        }
+
+        let p1 = pad64(encode_message_pack(FLAGS_MESSAGE_PROTOCOL, b"alpha").unwrap());
+        let p2 = pad64(encode_message_pack(FLAGS_TLS_HANDSHAKE, &[0x33; 70]).unwrap());
+        let p3 = pad64(encode_message_pack(FLAGS_TLS_DATA, b"gamma-payload").unwrap());
+        assert!(p2.len() > USB_CHUNK_SIZE);
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&p1);
+        stream.extend_from_slice(&p2);
+        stream.extend_from_slice(&p3);
+        let n = stream.len();
+
+        let drain_all = |s: &mut PackStream| {
+            let mut out = Vec::new();
+            while let Some(pack) = s.try_take_pack().unwrap() {
+                out.push(pack);
+            }
+            out
+        };
+
+        // Every 1-split point
+        for i in 0..=n {
+            let mut s = PackStream::new();
+            let mut got = Vec::new();
+            s.push(&stream[..i]);
+            got.extend(drain_all(&mut s));
+            s.push(&stream[i..]);
+            got.extend(drain_all(&mut s));
+            assert_eq!(got.len(), 3, "1-split at {i}");
+            assert_eq!(got[0].flags, FLAGS_MESSAGE_PROTOCOL);
+            assert_eq!(got[0].payload, b"alpha");
+            assert_eq!(got[1].flags, FLAGS_TLS_HANDSHAKE);
+            assert_eq!(got[1].payload, vec![0x33; 70]);
+            assert_eq!(got[2].flags, FLAGS_TLS_DATA);
+            assert_eq!(got[2].payload, b"gamma-payload");
+            assert_eq!(s.buffered_len(), 0);
+        }
+
+        // Every 2-split point (step by 3 to keep test runtime fast while covering all offsets mod 3)
+        for i in (0..=n).step_by(3) {
+            for j in (i..=n).step_by(3) {
+                let mut s = PackStream::new();
+                let mut got = Vec::new();
+                s.push(&stream[..i]);
+                got.extend(drain_all(&mut s));
+                s.push(&stream[i..j]);
+                got.extend(drain_all(&mut s));
+                s.push(&stream[j..]);
+                got.extend(drain_all(&mut s));
+                assert_eq!(got.len(), 3, "2-split at ({i}, {j})");
+                assert_eq!(got[0].payload, b"alpha");
+                assert_eq!(got[1].payload, vec![0x33; 70]);
+                assert_eq!(got[2].payload, b"gamma-payload");
+                assert_eq!(s.buffered_len(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn only_allowlisted_opcodes_can_be_encoded() {
+        for op in 0u8..=u8::MAX {
+            let msg_res = encode_mcu_message(op, &[], true);
+            let usb_res = encode_mcu_usb_packet(op, &[], true);
+            if ALLOWED_OPCODES.contains(&op) {
+                assert!(msg_res.is_ok(), "allowlisted opcode 0x{op:02x} failed");
+                assert!(usb_res.is_ok(), "allowlisted USB opcode 0x{op:02x} failed");
+            } else {
+                assert_eq!(msg_res, Err(ProtocolError::ForbiddenCommand(op)));
+                assert_eq!(usb_res, Err(ProtocolError::ForbiddenCommand(op)));
+            }
+        }
+        // Explicitly verify dangerous flash/PSK/firmware opcodes are blocked.
+        for forbidden in [0xa4u8, 0xe0, 0xf0, 0x80] {
+            assert_eq!(
+                encode_mcu_message(forbidden, &[], true),
+                Err(ProtocolError::ForbiddenCommand(forbidden))
+            );
+        }
     }
 }

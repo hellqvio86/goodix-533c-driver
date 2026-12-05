@@ -33,6 +33,8 @@ extern "C" {
  *     goodix_533c_last_error_code() for programmatic handling.
  */
 
+#define GOODIX_533C_ABI_VERSION 1U
+
 typedef struct Goodix533cHandle Goodix533cHandle;
 
 /* Status codes returned by goodix_533c_* functions. */
@@ -45,8 +47,13 @@ typedef enum Goodix533cStatus {
     GOODIX_533C_ERR_TLS = -5,
     GOODIX_533C_ERR_CAPTURE = -6,
     GOODIX_533C_ERR_TIMEOUT = -7,
+    GOODIX_533C_ERR_SESSION = -8,
+    GOODIX_533C_ERR_ACCESS = -9,
     GOODIX_533C_ERR_PANIC = -99,
 } Goodix533cStatus;
+
+/* Return compiled C-ABI version (GOODIX_533C_ABI_VERSION). */
+uint32_t goodix_533c_abi_version(void);
 
 /* Return thread-local NUL-terminated last error message ("" if none). */
 const char *goodix_533c_last_error(void);

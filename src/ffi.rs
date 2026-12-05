@@ -7,12 +7,18 @@ use std::ptr;
 use std::slice;
 use std::time::Duration;
 
+use zeroize::Zeroizing;
+
 use crate::capture::{
     calibrate, capture_raw_frame, generate_fdt_base, normalize_with_background, CalibrationParams,
-    FDT_BASE_LEN, SENSOR_HEIGHT, SENSOR_PIXELS, SENSOR_WIDTH,
+    CaptureError, FDT_BASE_LEN, FDT_REPLY_LEN, FINGER_SETTLE_DELAY, SENSOR_HEIGHT, SENSOR_PIXELS,
+    SENSOR_WIDTH,
 };
+use crate::protocol::{CMD_MCU_SWITCH_TO_FDT_DOWN, CMD_MCU_SWITCH_TO_FDT_UP};
 use crate::tls::{verify_default_psk, GoodixTlsSession, TlsError, DEFAULT_PSK};
-use crate::usb::{GoodixUsb, UsbError};
+use crate::usb::{GoodixTransport, GoodixUsb, UsbError};
+
+pub const GOODIX_533C_ABI_VERSION: u32 = 1;
 
 pub const GOODIX_533C_OK: i32 = 0;
 pub const GOODIX_533C_ERR_INVALID_ARG: i32 = -1;
@@ -22,6 +28,8 @@ pub const GOODIX_533C_ERR_PSK_MISMATCH: i32 = -4;
 pub const GOODIX_533C_ERR_TLS: i32 = -5;
 pub const GOODIX_533C_ERR_CAPTURE: i32 = -6;
 pub const GOODIX_533C_ERR_TIMEOUT: i32 = -7;
+pub const GOODIX_533C_ERR_SESSION: i32 = -8;
+pub const GOODIX_533C_ERR_ACCESS: i32 = -9;
 pub const GOODIX_533C_ERR_PANIC: i32 = -99;
 
 thread_local! {
@@ -40,17 +48,29 @@ fn set_last_error_with_code(code: i32, msg: impl AsRef<str>) {
     });
 }
 
-fn set_last_error(msg: impl AsRef<str>) {
-    set_last_error_with_code(GOODIX_533C_ERR_CAPTURE, msg);
+fn fail(code: i32, msg: impl AsRef<str>) -> i32 {
+    set_last_error_with_code(code, msg);
+    code
 }
 
 fn clear_last_error() {
     set_last_error_with_code(GOODIX_533C_OK, "");
 }
 
+fn ffi_call(fn_name: &str, f: impl FnOnce() -> i32) -> i32 {
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(code) => code,
+        Err(_) => fail(
+            GOODIX_533C_ERR_PANIC,
+            format!("internal panic in {fn_name}"),
+        ),
+    }
+}
+
 /// Opaque handle to an initialized Goodix `27c6:533c` sensor session.
 pub struct Goodix533cHandle {
-    usb: GoodixUsb,
+    usb: Box<dyn GoodixTransport>,
     tls: GoodixTlsSession,
     calib: CalibrationParams,
     background: Vec<u16>,
@@ -60,44 +80,90 @@ pub struct Goodix533cHandle {
     last_fdt_up_base: [u8; FDT_BASE_LEN],
 }
 
+impl Goodix533cHandle {
+    /// Open and initialize a `Goodix533cHandle` over any `GoodixTransport` implementation.
+    pub fn open_with_transport(usb: Box<dyn GoodixTransport>) -> Result<Self, (i32, String)> {
+        let _ = usb.nop();
+        let firmware = usb
+            .firmware_version()
+            .map_err(|e| (GOODIX_533C_ERR_USB, e.to_string()))?;
+        verify_default_psk(&*usb).map_err(|e| match e {
+            TlsError::PskMismatch { .. } => (GOODIX_533C_ERR_PSK_MISMATCH, e.to_string()),
+            other => (GOODIX_533C_ERR_TLS, other.to_string()),
+        })?;
+        usb.reset_sensor(20)
+            .map_err(|e| (GOODIX_533C_ERR_USB, e.to_string()))?;
+        let otp = usb
+            .read_otp()
+            .map_err(|e| (GOODIX_533C_ERR_USB, e.to_string()))?;
+        let mut calib = CalibrationParams::from_otp(&otp)
+            .map_err(|e| (GOODIX_533C_ERR_CAPTURE, e.to_string()))?;
+        let mut tls = GoodixTlsSession::connect(&*usb, DEFAULT_PSK)
+            .map_err(|e| (GOODIX_533C_ERR_TLS, e.to_string()))?;
+        let background = calibrate(&*usb, &mut tls, &mut calib)
+            .map_err(|e| (GOODIX_533C_ERR_CAPTURE, e.to_string()))?;
+
+        let last_fdt_up_base = calib.fdt_base_down;
+        Ok(Self {
+            usb,
+            tls,
+            calib,
+            background,
+            firmware,
+            fdt_down_armed: false,
+            fdt_up_armed: false,
+            last_fdt_up_base,
+        })
+    }
+
+    fn recover_session(&mut self) -> Result<(), (i32, String)> {
+        self.fdt_down_armed = false;
+        self.fdt_up_armed = false;
+        self.usb.empty_buffer();
+        self.usb.reset_sensor(20).map_err(|e| {
+            (
+                GOODIX_533C_ERR_SESSION,
+                format!("session recovery reset failed: {e}"),
+            )
+        })?;
+        let mut new_tls = GoodixTlsSession::connect(&*self.usb, DEFAULT_PSK).map_err(|e| {
+            (
+                GOODIX_533C_ERR_SESSION,
+                format!("session recovery TLS failed: {e}"),
+            )
+        })?;
+        let bg = calibrate(&*self.usb, &mut new_tls, &mut self.calib).map_err(|e| {
+            (
+                GOODIX_533C_ERR_SESSION,
+                format!("session recovery calibrate failed: {e}"),
+            )
+        })?;
+        self.tls = new_tls;
+        self.background = bg;
+        self.last_fdt_up_base = self.calib.fdt_base_down;
+        Ok(())
+    }
+}
+
 fn open_with_usb(usb_res: Result<GoodixUsb, UsbError>) -> Result<Goodix533cHandle, (i32, String)> {
-    let usb = usb_res.map_err(|e| match e {
-        UsbError::NotFound => (GOODIX_533C_ERR_NOT_FOUND, e.to_string()),
-        UsbError::Timeout => (GOODIX_533C_ERR_TIMEOUT, e.to_string()),
-        other => (GOODIX_533C_ERR_USB, other.to_string()),
+    let usb = usb_res.map_err(|e| {
+        if e.is_permission_denied() {
+            (GOODIX_533C_ERR_ACCESS, e.to_string())
+        } else {
+            match e {
+                UsbError::NotFound => (GOODIX_533C_ERR_NOT_FOUND, e.to_string()),
+                UsbError::Timeout => (GOODIX_533C_ERR_TIMEOUT, e.to_string()),
+                other => (GOODIX_533C_ERR_USB, other.to_string()),
+            }
+        }
     })?;
+    Goodix533cHandle::open_with_transport(Box::new(usb))
+}
 
-    let _ = usb.nop();
-    let firmware = usb
-        .firmware_version()
-        .map_err(|e| (GOODIX_533C_ERR_USB, e.to_string()))?;
-    verify_default_psk(&usb).map_err(|e| match e {
-        TlsError::PskMismatch { .. } => (GOODIX_533C_ERR_PSK_MISMATCH, e.to_string()),
-        other => (GOODIX_533C_ERR_TLS, other.to_string()),
-    })?;
-    usb.reset_sensor(20)
-        .map_err(|e| (GOODIX_533C_ERR_USB, e.to_string()))?;
-    let otp = usb
-        .read_otp()
-        .map_err(|e| (GOODIX_533C_ERR_USB, e.to_string()))?;
-    let mut calib =
-        CalibrationParams::from_otp(&otp).map_err(|e| (GOODIX_533C_ERR_CAPTURE, e.to_string()))?;
-    let mut tls = GoodixTlsSession::connect(&usb, DEFAULT_PSK)
-        .map_err(|e| (GOODIX_533C_ERR_TLS, e.to_string()))?;
-    let background = calibrate(&usb, &mut tls, &mut calib)
-        .map_err(|e| (GOODIX_533C_ERR_CAPTURE, e.to_string()))?;
-
-    let last_fdt_up_base = calib.fdt_base_down;
-    Ok(Goodix533cHandle {
-        usb,
-        tls,
-        calib,
-        background,
-        firmware,
-        fdt_down_armed: false,
-        fdt_up_armed: false,
-        last_fdt_up_base,
-    })
+/// Return the compiled C-ABI version (`GOODIX_533C_ABI_VERSION`).
+#[no_mangle]
+pub extern "C" fn goodix_533c_abi_version() -> u32 {
+    GOODIX_533C_ABI_VERSION
 }
 
 /// Return a pointer to the thread-local NUL-terminated last error string (`""` if none).
@@ -133,32 +199,22 @@ pub extern "C" fn goodix_533c_height() -> u32 {
 /// `out_handle` must be a valid, non-null, properly aligned pointer to a `Goodix533cHandle *`.
 #[no_mangle]
 pub unsafe extern "C" fn goodix_533c_open_ex(out_handle: *mut *mut Goodix533cHandle) -> i32 {
-    clear_last_error();
-    if out_handle.is_null() {
-        set_last_error_with_code(
-            GOODIX_533C_ERR_INVALID_ARG,
-            "invalid argument: null out_handle pointer",
-        );
-        return GOODIX_533C_ERR_INVALID_ARG;
-    }
-    unsafe { *out_handle = ptr::null_mut() };
-    match catch_unwind(|| open_with_usb(GoodixUsb::open_first())) {
-        Ok(Ok(handle)) => {
-            unsafe { *out_handle = Box::into_raw(Box::new(handle)) };
-            GOODIX_533C_OK
-        }
-        Ok(Err((code, msg))) => {
-            set_last_error_with_code(code, msg);
-            code
-        }
-        Err(_) => {
-            set_last_error_with_code(
-                GOODIX_533C_ERR_PANIC,
-                "internal panic in goodix_533c_open_ex",
+    ffi_call("goodix_533c_open_ex", || {
+        if out_handle.is_null() {
+            return fail(
+                GOODIX_533C_ERR_INVALID_ARG,
+                "invalid argument: null out_handle pointer",
             );
-            GOODIX_533C_ERR_PANIC
         }
-    }
+        unsafe { *out_handle = ptr::null_mut() };
+        match open_with_usb(GoodixUsb::open_first()) {
+            Ok(handle) => {
+                unsafe { *out_handle = Box::into_raw(Box::new(handle)) };
+                GOODIX_533C_OK
+            }
+            Err((code, msg)) => fail(code, msg),
+        }
+    })
 }
 
 /// Open a specific Goodix `27c6:533c` sensor by USB bus number and device address, writing the
@@ -172,32 +228,22 @@ pub unsafe extern "C" fn goodix_533c_open_bus_addr_ex(
     addr: u8,
     out_handle: *mut *mut Goodix533cHandle,
 ) -> i32 {
-    clear_last_error();
-    if out_handle.is_null() {
-        set_last_error_with_code(
-            GOODIX_533C_ERR_INVALID_ARG,
-            "invalid argument: null out_handle pointer",
-        );
-        return GOODIX_533C_ERR_INVALID_ARG;
-    }
-    unsafe { *out_handle = ptr::null_mut() };
-    match catch_unwind(|| open_with_usb(GoodixUsb::open_bus_addr(bus, addr))) {
-        Ok(Ok(handle)) => {
-            unsafe { *out_handle = Box::into_raw(Box::new(handle)) };
-            GOODIX_533C_OK
-        }
-        Ok(Err((code, msg))) => {
-            set_last_error_with_code(code, msg);
-            code
-        }
-        Err(_) => {
-            set_last_error_with_code(
-                GOODIX_533C_ERR_PANIC,
-                "internal panic in goodix_533c_open_bus_addr_ex",
+    ffi_call("goodix_533c_open_bus_addr_ex", || {
+        if out_handle.is_null() {
+            return fail(
+                GOODIX_533C_ERR_INVALID_ARG,
+                "invalid argument: null out_handle pointer",
             );
-            GOODIX_533C_ERR_PANIC
         }
-    }
+        unsafe { *out_handle = ptr::null_mut() };
+        match open_with_usb(GoodixUsb::open_bus_addr(bus, addr)) {
+            Ok(handle) => {
+                unsafe { *out_handle = Box::into_raw(Box::new(handle)) };
+                GOODIX_533C_OK
+            }
+            Err((code, msg)) => fail(code, msg),
+        }
+    })
 }
 
 /// Open, verify PSK, calibrate, and establish a TLS-PSK session with the first Goodix `27c6:533c`.
@@ -230,15 +276,13 @@ pub unsafe extern "C" fn goodix_533c_firmware_version(
     out_buf: *mut c_char,
     out_len: usize,
 ) -> i32 {
-    clear_last_error();
-    if handle.is_null() || out_buf.is_null() || out_len == 0 {
-        set_last_error_with_code(
-            GOODIX_533C_ERR_INVALID_ARG,
-            "invalid argument: null pointer or zero buffer length",
-        );
-        return GOODIX_533C_ERR_INVALID_ARG;
-    }
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    ffi_call("goodix_533c_firmware_version", || {
+        if handle.is_null() || out_buf.is_null() || out_len == 0 || out_len > isize::MAX as usize {
+            return fail(
+                GOODIX_533C_ERR_INVALID_ARG,
+                "invalid argument: null pointer, zero buffer length, or oversized length",
+            );
+        }
         let handle = unsafe { &*handle };
         let bytes = handle.firmware.as_bytes();
         let copy_len = bytes.len().min(out_len - 1);
@@ -246,14 +290,7 @@ pub unsafe extern "C" fn goodix_533c_firmware_version(
         dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
         dst[copy_len] = 0;
         GOODIX_533C_OK
-    }));
-    match res {
-        Ok(code) => code,
-        Err(_) => {
-            set_last_error("internal panic in goodix_533c_firmware_version");
-            GOODIX_533C_ERR_PANIC
-        }
-    }
+    })
 }
 
 /// Wait for a finger touch (up to `timeout_ms`) and write a normalized `108 * 88` 8-bit
@@ -270,18 +307,26 @@ pub unsafe extern "C" fn goodix_533c_capture(
     out_buf: *mut u8,
     out_len: usize,
 ) -> i32 {
-    clear_last_error();
-    if handle.is_null() || out_buf.is_null() || out_len < SENSOR_PIXELS {
-        set_last_error_with_code(
-            GOODIX_533C_ERR_INVALID_ARG,
-            "invalid argument: null pointer or buffer smaller than 9504 bytes",
-        );
-        return GOODIX_533C_ERR_INVALID_ARG;
-    }
+    ffi_call("goodix_533c_capture", || {
+        if handle.is_null()
+            || out_buf.is_null()
+            || out_len < SENSOR_PIXELS
+            || out_len > isize::MAX as usize
+        {
+            return fail(
+                GOODIX_533C_ERR_INVALID_ARG,
+                "invalid argument: null pointer, buffer smaller than 9504 bytes, or oversized length",
+            );
+        }
 
-    let res = catch_unwind(AssertUnwindSafe(|| {
         let handle = unsafe { &mut *handle };
         let out = unsafe { slice::from_raw_parts_mut(out_buf, SENSOR_PIXELS) };
+
+        if handle.tls.is_poisoned() {
+            if let Err((code, msg)) = handle.recover_session() {
+                return fail(code, msg);
+            }
+        }
 
         if handle.fdt_up_armed {
             handle.fdt_up_armed = false;
@@ -296,64 +341,84 @@ pub unsafe extern "C" fn goodix_533c_capture(
             fdt_req[2..].copy_from_slice(&handle.calib.fdt_base_down);
             if let Err(err) = handle.usb.arm_fdt_down(&fdt_req) {
                 handle.usb.empty_buffer();
-                set_last_error(format!("arm_fdt_down failed: {err}"));
-                return GOODIX_533C_ERR_CAPTURE;
+                return fail(
+                    GOODIX_533C_ERR_CAPTURE,
+                    format!("arm_fdt_down failed: {err}"),
+                );
             }
             handle.fdt_down_armed = true;
         }
 
         let timeout = Duration::from_millis(u64::from(timeout_ms));
-        let fdt_reply = match handle.usb.poll_fdt_event(timeout) {
+        let fdt_reply = match handle
+            .usb
+            .poll_fdt_event(CMD_MCU_SWITCH_TO_FDT_DOWN, timeout)
+        {
             Ok(reply) => {
                 handle.fdt_down_armed = false;
                 reply
             }
             Err(UsbError::Timeout) => {
-                set_last_error("finger capture timed out");
-                return GOODIX_533C_ERR_TIMEOUT;
+                return fail(GOODIX_533C_ERR_TIMEOUT, "finger capture timed out");
             }
             Err(err) => {
                 handle.fdt_down_armed = false;
                 handle.usb.empty_buffer();
-                set_last_error(format!("poll_fdt_event failed: {err}"));
-                return GOODIX_533C_ERR_CAPTURE;
+                return fail(
+                    GOODIX_533C_ERR_CAPTURE,
+                    format!("poll_fdt_event failed: {err}"),
+                );
             }
         };
 
-        if fdt_reply.len() >= 4 + FDT_BASE_LEN {
-            handle.last_fdt_up_base = generate_fdt_base(&fdt_reply[4..4 + FDT_BASE_LEN]);
-        } else {
-            handle.last_fdt_up_base = handle.calib.fdt_base_down;
+        if fdt_reply.len() != FDT_REPLY_LEN {
+            return fail(
+                GOODIX_533C_ERR_CAPTURE,
+                format!(
+                    "invalid FDT-down reply length: expected {FDT_REPLY_LEN}, got {}",
+                    fdt_reply.len()
+                ),
+            );
         }
+        handle.last_fdt_up_base = match generate_fdt_base(&fdt_reply[4..FDT_REPLY_LEN]) {
+            Ok(base) => base,
+            Err(err) => return fail(GOODIX_533C_ERR_CAPTURE, err.to_string()),
+        };
 
-        // Allow the finger to settle flat on the sensor after initial FDT contact.
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(FINGER_SETTLE_DELAY);
 
-        let finger =
-            match capture_raw_frame(&handle.usb, &mut handle.tls, true, true, handle.calib.dac_h) {
+        let finger = Zeroizing::new(
+            match capture_raw_frame(
+                &*handle.usb,
+                &mut handle.tls,
+                true,
+                true,
+                handle.calib.dac_h,
+            ) {
                 Ok(frame) => frame,
+                Err(CaptureError::Tls(tls_err)) => {
+                    // Attempt transparent TLS session recovery so the next capture call can succeed.
+                    if let Err((code, msg)) = handle.recover_session() {
+                        return fail(code, format!("{tls_err}; {msg}"));
+                    }
+                    return fail(GOODIX_533C_ERR_CAPTURE, tls_err.to_string());
+                }
                 Err(err) => {
                     handle.usb.empty_buffer();
-                    set_last_error(err.to_string());
-                    return GOODIX_533C_ERR_CAPTURE;
+                    return fail(GOODIX_533C_ERR_CAPTURE, err.to_string());
                 }
-            };
-        let normalized = normalize_with_background(&finger, &handle.background);
+            },
+        );
+        let normalized = Zeroizing::new(normalize_with_background(&finger, &handle.background));
         if normalized.len() != SENSOR_PIXELS {
-            set_last_error("unexpected normalized frame length");
-            return GOODIX_533C_ERR_CAPTURE;
+            return fail(
+                GOODIX_533C_ERR_CAPTURE,
+                "unexpected normalized frame length",
+            );
         }
         out.copy_from_slice(&normalized);
         GOODIX_533C_OK
-    }));
-
-    match res {
-        Ok(code) => code,
-        Err(_) => {
-            set_last_error("internal panic in goodix_533c_capture");
-            GOODIX_533C_ERR_PANIC
-        }
-    }
+    })
 }
 
 /// Wait for the finger to be lifted from the sensor (up to `timeout_ms`).
@@ -366,13 +431,11 @@ pub unsafe extern "C" fn goodix_533c_wait_finger_up(
     handle: *mut Goodix533cHandle,
     timeout_ms: u32,
 ) -> i32 {
-    clear_last_error();
-    if handle.is_null() {
-        set_last_error("invalid argument: null handle");
-        return GOODIX_533C_ERR_INVALID_ARG;
-    }
+    ffi_call("goodix_533c_wait_finger_up", || {
+        if handle.is_null() {
+            return fail(GOODIX_533C_ERR_INVALID_ARG, "invalid argument: null handle");
+        }
 
-    let res = catch_unwind(AssertUnwindSafe(|| {
         let handle = unsafe { &mut *handle };
 
         if handle.fdt_down_armed {
@@ -388,38 +451,28 @@ pub unsafe extern "C" fn goodix_533c_wait_finger_up(
             fdt_req[2..].copy_from_slice(&handle.last_fdt_up_base);
             if let Err(err) = handle.usb.arm_fdt_up(&fdt_req) {
                 handle.usb.empty_buffer();
-                set_last_error(format!("arm_fdt_up failed: {err}"));
-                return GOODIX_533C_ERR_CAPTURE;
+                return fail(GOODIX_533C_ERR_CAPTURE, format!("arm_fdt_up failed: {err}"));
             }
             handle.fdt_up_armed = true;
         }
 
         let timeout = Duration::from_millis(u64::from(timeout_ms));
-        match handle.usb.poll_fdt_event(timeout) {
+        match handle.usb.poll_fdt_event(CMD_MCU_SWITCH_TO_FDT_UP, timeout) {
             Ok(_) => {
                 handle.fdt_up_armed = false;
                 GOODIX_533C_OK
             }
-            Err(UsbError::Timeout) => {
-                set_last_error("finger-up wait timed out");
-                GOODIX_533C_ERR_TIMEOUT
-            }
+            Err(UsbError::Timeout) => fail(GOODIX_533C_ERR_TIMEOUT, "finger-up wait timed out"),
             Err(err) => {
                 handle.fdt_up_armed = false;
                 handle.usb.empty_buffer();
-                set_last_error(format!("poll_fdt_event (up) failed: {err}"));
-                GOODIX_533C_ERR_CAPTURE
+                fail(
+                    GOODIX_533C_ERR_CAPTURE,
+                    format!("poll_fdt_event (up) failed: {err}"),
+                )
             }
         }
-    }));
-
-    match res {
-        Ok(code) => code,
-        Err(_) => {
-            set_last_error("internal panic in goodix_533c_wait_finger_up");
-            GOODIX_533C_ERR_PANIC
-        }
-    }
+    })
 }
 
 /// Put the sensor into sleep mode and free `handle`.
@@ -477,15 +530,34 @@ mod tests {
             let msg = CStr::from_ptr(goodix_533c_last_error()).to_str().unwrap();
             assert!(msg.contains("invalid argument"));
 
-            assert_eq!(
-                goodix_533c_firmware_version(ptr::null(), fw_buf.as_mut_ptr(), fw_buf.len()),
-                GOODIX_533C_ERR_INVALID_ARG
-            );
+            assert_eq!(goodix_533c_abi_version(), GOODIX_533C_ABI_VERSION);
 
             assert_eq!(
                 goodix_533c_wait_finger_up(ptr::null_mut(), 100),
                 GOODIX_533C_ERR_INVALID_ARG
             );
+            assert_eq!(goodix_533c_last_error_code(), GOODIX_533C_ERR_INVALID_ARG);
+
+            assert_eq!(
+                goodix_533c_firmware_version(ptr::null(), fw_buf.as_mut_ptr(), fw_buf.len()),
+                GOODIX_533C_ERR_INVALID_ARG
+            );
+            assert_eq!(goodix_533c_last_error_code(), GOODIX_533C_ERR_INVALID_ARG);
+
+            assert_eq!(
+                goodix_533c_firmware_version(
+                    ptr::NonNull::dangling().as_ptr(),
+                    fw_buf.as_mut_ptr(),
+                    (isize::MAX as usize) + 1
+                ),
+                GOODIX_533C_ERR_INVALID_ARG
+            );
+            assert_eq!(goodix_533c_last_error_code(), GOODIX_533C_ERR_INVALID_ARG);
+
+            // Panic path must set GOODIX_533C_ERR_PANIC in last_error_code().
+            let panic_rc = ffi_call("test_panic", || panic!("boom"));
+            assert_eq!(panic_rc, GOODIX_533C_ERR_PANIC);
+            assert_eq!(goodix_533c_last_error_code(), GOODIX_533C_ERR_PANIC);
 
             // Closing NULL must be a safe no-op
             goodix_533c_close(ptr::null_mut());

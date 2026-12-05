@@ -1,0 +1,6 @@
+# Opt-in udev rule granting active local session users raw USB access to 27c6:533c
+# for developer CLI testing (`cargo run -- probe/info/capture`).
+# Security note: only install this on trusted single-user development machines;
+# raw USB access bypasses fprintd/polkit.
+
+SUBSYSTEM=="usb", ATTRS{idVendor}=="27c6", ATTRS{idProduct}=="533c", TAG+="uaccess", ATTR{power/control}="auto"

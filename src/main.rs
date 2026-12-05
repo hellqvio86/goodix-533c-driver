@@ -2,9 +2,11 @@ use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use zeroize::Zeroizing;
+
 use goodix_533c::capture::{
-    calibrate, normalize_with_background, wait_and_capture_finger, write_pgm_u12, write_pgm_u8,
-    CalibrationParams, SENSOR_HEIGHT, SENSOR_WIDTH,
+    calibrate, normalize_with_background, wait_and_capture_finger, write_pgm_u12_with_force,
+    write_pgm_u8_with_force, CalibrationParams, SENSOR_HEIGHT, SENSOR_WIDTH,
 };
 use goodix_533c::find_devices;
 use goodix_533c::tls::{verify_default_psk, GoodixTlsSession, DEFAULT_PSK};
@@ -112,7 +114,7 @@ fn cmd_info(device_spec: Option<&str>, verbose: bool) {
     }
 
     match dev.reset_sensor(20) {
-        Ok((ok, num)) => println!("Sensor reset     : ok={ok}, id={num:?}"),
+        Ok(num) => println!("Sensor reset     : ok=true, id={num:?}"),
         Err(err) => eprintln!("Sensor reset     : error ({err})"),
     }
 
@@ -161,6 +163,7 @@ fn cmd_capture(
     timeout_secs: u64,
     out_path: PathBuf,
     verbose: bool,
+    force: bool,
 ) {
     let dev = open_device(device_spec, verbose);
 
@@ -207,13 +210,14 @@ fn cmd_capture(
     };
     vlog(verbose, format!("TLS established: {}", tls.cipher_info()));
 
-    let bg = match calibrate(&dev, &mut tls, &mut calib) {
+    let bg = Zeroizing::new(match calibrate(&dev, &mut tls, &mut calib) {
         Ok(bg) => bg,
         Err(err) => {
             eprintln!("Calibration failed: {err}");
+            let _ = dev.sleep_mode();
             std::process::exit(1);
         }
-    };
+    });
     vlog(
         verbose,
         format!(
@@ -225,8 +229,11 @@ fn cmd_capture(
     );
 
     if !wait_finger {
-        if let Err(err) = write_pgm_u12(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &bg) {
+        if let Err(err) =
+            write_pgm_u12_with_force(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &bg, force)
+        {
             eprintln!("Failed to write {}: {err}", out_path.display());
+            let _ = dev.sleep_mode();
             std::process::exit(1);
         }
         let min = bg.iter().copied().min().unwrap_or(0);
@@ -243,26 +250,38 @@ fn cmd_capture(
     }
 
     println!("Place finger on sensor (timeout {timeout_secs}s)...");
-    let finger =
+    let finger = Zeroizing::new(
         match wait_and_capture_finger(&dev, &mut tls, &calib, Duration::from_secs(timeout_secs)) {
             Ok(f) => f,
             Err(err) => {
                 eprintln!("Finger capture failed: {err}");
+                let _ = dev.sleep_mode();
                 std::process::exit(1);
             }
-        };
+        },
+    );
     if raw_12bit {
-        if let Err(err) = write_pgm_u12(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &finger) {
+        if let Err(err) =
+            write_pgm_u12_with_force(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &finger, force)
+        {
             eprintln!("Failed to write {}: {err}", out_path.display());
+            let _ = dev.sleep_mode();
             std::process::exit(1);
         }
     } else {
-        let normalized = normalize_with_background(&finger, &bg);
-        if let Err(err) = write_pgm_u8(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &normalized) {
+        let normalized = Zeroizing::new(normalize_with_background(&finger, &bg));
+        if let Err(err) =
+            write_pgm_u8_with_force(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &normalized, force)
+        {
             eprintln!("Failed to write {}: {err}", out_path.display());
+            let _ = dev.sleep_mode();
             std::process::exit(1);
         }
     }
+    eprintln!(
+        "Notice: {} contains biometric fingerprint data (written with mode 0600).",
+        out_path.display()
+    );
     println!(
         "Captured fingerprint ({}x{}, {}) -> {}",
         SENSOR_WIDTH,
@@ -289,6 +308,7 @@ fn print_usage() {
     println!("  --device BUS:ADDR      Select a specific USB device (e.g. 1:3)");
     println!("  --timeout SECS         Finger wait timeout in seconds (default: 15)");
     println!("  --raw                  Write raw 12-bit PGM instead of normalized 8-bit");
+    println!("  --force                Overwrite an existing output file (refuses symlinks)");
     println!("  -v, --verbose          Print step-by-step protocol and calibration diagnostics");
 }
 
@@ -298,6 +318,7 @@ fn main() {
     let mut timeout_secs: u64 = 15;
     let mut raw_12bit = false;
     let mut verbose = false;
+    let mut force = false;
     let mut positional: Vec<String> = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -322,6 +343,7 @@ fn main() {
                 }
             },
             "--raw" => raw_12bit = true,
+            "--force" => force = true,
             other if other.starts_with('-') => {
                 eprintln!("Unknown option: {other}");
                 print_usage();
@@ -348,6 +370,7 @@ fn main() {
                 timeout_secs,
                 out,
                 verbose,
+                force,
             );
         }
         Some("capture") => {
@@ -362,6 +385,7 @@ fn main() {
                 timeout_secs,
                 out,
                 verbose,
+                force,
             );
         }
         Some(other) => {

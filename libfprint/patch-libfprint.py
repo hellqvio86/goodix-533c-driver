@@ -15,11 +15,14 @@ def main() -> None:
 
     shutil.copy2(driver_src, fp_root / "libfprint" / "drivers" / "goodix533c.c")
 
-    # 1. Register driver name in top-level meson.build
+    # 1. Verify expected libfprint version and register driver name in top-level meson.build
     mb = fp_root / "meson.build"
     txt = mb.read_text(encoding="utf-8")
+    if "version: '1.94." not in txt:
+        raise SystemExit("Unexpected libfprint version in meson.build (expected 1.94.x)")
     if "'goodix533c'" not in txt:
-        assert "'goodixmoc': {}," in txt, "Expected \"'goodixmoc': {},\" in meson.build"
+        if "'goodixmoc': {}," not in txt:
+            raise SystemExit("Expected \"'goodixmoc': {},\" in meson.build")
         txt = txt.replace("'goodixmoc': {},", "'goodixmoc': {},\n    'goodix533c': {},", 1)
         mb.write_text(txt, encoding="utf-8")
 
@@ -27,9 +30,9 @@ def main() -> None:
     lmb = fp_root / "libfprint" / "meson.build"
     ltxt = lmb.read_text(encoding="utf-8")
     if "'goodix533c'" not in ltxt:
-        if "'goodixmoc' : files(" not in ltxt or "deps = [" not in ltxt:
+        if "'goodixmoc' : files(" not in ltxt or ltxt.count("deps = [") != 1:
             raise SystemExit(
-                "Unsupported libfprint/meson.build layout: expected \"'goodixmoc' : files(\" and \"deps = [\"."
+                "Unsupported libfprint/meson.build layout: expected \"'goodixmoc' : files(\" and a single \"deps = [\"."
             )
         ltxt = ltxt.replace(
             "'goodixmoc' : files(",

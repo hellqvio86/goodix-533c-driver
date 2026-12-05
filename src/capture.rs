@@ -1,9 +1,12 @@
 //! GF5288 (`27c6:533c`) OTP calibration, sensor config, FDT, and 12-bit image capture.
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
+
+use zeroize::Zeroizing;
 
 use crate::tls::{GoodixTlsSession, TlsError};
 use crate::usb::{GoodixTransport, UsbError};
@@ -13,6 +16,10 @@ pub const SENSOR_HEIGHT: usize = 88;
 pub const SENSOR_PIXELS: usize = SENSOR_WIDTH * SENSOR_HEIGHT;
 pub const PACKED_IMAGE_BYTES: usize = SENSOR_PIXELS * 3 / 2; // 14256 bytes (12-bit packed)
 pub const FDT_BASE_LEN: usize = 24;
+pub const FDT_REPLY_LEN: usize = 4 + FDT_BASE_LEN;
+pub const TLS_FRAME_PREFIX_LEN: usize = 9;
+/// Delay after FDT-down before capturing a finger frame so the finger settles flat.
+pub const FINGER_SETTLE_DELAY: Duration = Duration::from_millis(150);
 
 const TCODE_TAG: u16 = 0x005c;
 const DAC_L_TAG: u16 = 0x0220;
@@ -62,6 +69,7 @@ pub enum CaptureError {
     Usb(UsbError),
     Tls(TlsError),
     InvalidOtp(&'static str),
+    InvalidFdtData(usize),
     ConfigUploadFailed,
     InvalidImagePayload(usize),
     Io(std::io::Error),
@@ -73,6 +81,12 @@ impl fmt::Display for CaptureError {
             Self::Usb(err) => write!(f, "USB error: {err}"),
             Self::Tls(err) => write!(f, "TLS error: {err}"),
             Self::InvalidOtp(msg) => write!(f, "invalid OTP: {msg}"),
+            Self::InvalidFdtData(len) => {
+                write!(
+                    f,
+                    "invalid FDT data length: expected {FDT_BASE_LEN} bytes, got {len}"
+                )
+            }
             Self::ConfigUploadFailed => write!(f, "MCU rejected sensor config upload"),
             Self::InvalidImagePayload(len) => write!(f, "unexpected decrypted image size: {len}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
@@ -212,8 +226,11 @@ fn fix_config_checksum(config: &mut [u8; 256]) {
     config[255] = hi;
 }
 
-/// Convert raw FDT readings into the 24-byte FDT base table.
-pub fn generate_fdt_base(fdt_data: &[u8]) -> [u8; FDT_BASE_LEN] {
+/// Convert raw 24-byte FDT readings into the 24-byte FDT base table.
+pub fn generate_fdt_base(fdt_data: &[u8]) -> Result<[u8; FDT_BASE_LEN], CaptureError> {
+    if fdt_data.len() != FDT_BASE_LEN {
+        return Err(CaptureError::InvalidFdtData(fdt_data.len()));
+    }
     let mut base = [0u8; FDT_BASE_LEN];
     for (i, chunk) in fdt_data
         .as_chunks::<2>()
@@ -228,7 +245,7 @@ pub fn generate_fdt_base(fdt_data: &[u8]) -> [u8; FDT_BASE_LEN] {
         base[i * 2] = lo;
         base[i * 2 + 1] = hi;
     }
-    base
+    Ok(base)
 }
 
 /// Unpack Goodix 12-bit packed image bytes (6 bytes -> 4 pixels) into 12-bit `u16` samples.
@@ -244,7 +261,7 @@ pub fn decode_12bit_image(data: &[u8]) -> Vec<u16> {
 }
 
 /// Capture one encrypted image frame over an active TLS-PSK session.
-pub fn capture_raw_frame<T: GoodixTransport>(
+pub fn capture_raw_frame<T: GoodixTransport + ?Sized>(
     usb: &T,
     tls: &mut GoodixTlsSession,
     tx_enable: bool,
@@ -259,10 +276,11 @@ pub fn capture_raw_frame<T: GoodixTransport>(
     let request = [op_code, HV_VALUE, dac_lo, dac_hi];
 
     let tls_pack = usb.mcu_get_image_tls_payload(&request)?;
-    if tls_pack.len() <= 9 {
+    // Goodix 0xb2 packs carry a 9-byte MCU frame prefix before the TLS Application Data record.
+    if tls_pack.len() <= TLS_FRAME_PREFIX_LEN + 5 {
         return Err(CaptureError::InvalidImagePayload(tls_pack.len()));
     }
-    let decrypted = tls.decrypt_record(&tls_pack[9..])?;
+    let decrypted = Zeroizing::new(tls.decrypt_frame(&tls_pack[TLS_FRAME_PREFIX_LEN..])?);
     // GF5288_GM168SEC_APP_13016 appends a 4-byte trailer after the 14,256 packed pixel bytes (14,260 total).
     if decrypted.len() < PACKED_IMAGE_BYTES || decrypted.len() > PACKED_IMAGE_BYTES + 4 {
         return Err(CaptureError::InvalidImagePayload(decrypted.len()));
@@ -271,7 +289,7 @@ pub fn capture_raw_frame<T: GoodixTransport>(
 }
 
 /// Upload config, calibrate FDT base + background image, and return background frame.
-pub fn calibrate<T: GoodixTransport>(
+pub fn calibrate<T: GoodixTransport + ?Sized>(
     usb: &T,
     tls: &mut GoodixTlsSession,
     calib: &mut CalibrationParams,
@@ -288,11 +306,12 @@ pub fn calibrate<T: GoodixTransport>(
     fdt_req[1] = 0x01;
     fdt_req[2..].copy_from_slice(&calib.fdt_base_manual);
     let fdt_reply = usb.fdt_manual(&fdt_req)?;
-    if fdt_reply.len() >= 4 + FDT_BASE_LEN {
-        let base = generate_fdt_base(&fdt_reply[4..4 + FDT_BASE_LEN]);
-        calib.fdt_base_down = base;
-        calib.fdt_base_manual = base;
+    if fdt_reply.len() != FDT_REPLY_LEN {
+        return Err(CaptureError::InvalidFdtData(fdt_reply.len()));
     }
+    let base = generate_fdt_base(&fdt_reply[4..FDT_REPLY_LEN])?;
+    calib.fdt_base_down = base;
+    calib.fdt_base_manual = base;
 
     // Background frame (no finger) must use dac_l (dac_h saturates ~95% of pixels at 4095
     // when no finger is present). Residual 4x4 channel offset is equalized in normalization.
@@ -311,9 +330,11 @@ pub fn wait_and_capture_finger<T: GoodixTransport>(
     fdt_req[0] = 0x0c;
     fdt_req[1] = 0x01;
     fdt_req[2..].copy_from_slice(&calib.fdt_base_down);
-    let _ = usb.fdt_down(&fdt_req, timeout)?;
-    // Allow the finger to settle flat on the sensor after initial FDT contact.
-    std::thread::sleep(Duration::from_millis(150));
+    let fdt_reply = usb.fdt_down(&fdt_req, timeout)?;
+    if fdt_reply.len() != FDT_REPLY_LEN {
+        return Err(CaptureError::InvalidFdtData(fdt_reply.len()));
+    }
+    std::thread::sleep(FINGER_SETTLE_DELAY);
     capture_raw_frame(usb, tls, true, true, calib.dac_h)
 }
 
@@ -431,35 +452,88 @@ pub fn normalize_with_background(frame: &[u16], background: &[u16]) -> Vec<u8> {
         .collect()
 }
 
-/// Write an 8-bit binary PGM (P5) image.
+/// Write a biometric image file with restrictive `0600` permissions, refusing symlinks
+/// and (unless `force` is true) refusing to overwrite existing files.
+fn write_biometric_file(path: &Path, bytes: &[u8], force: bool) -> Result<(), CaptureError> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to write biometric data through a symlink",
+            )
+            .into());
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if force {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(0o400_000); // O_NOFOLLOW
+    }
+
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+/// Write an 8-bit binary PGM (P5) image (`0600` permissions, no symlink following, no overwrite).
 pub fn write_pgm_u8(
     path: &Path,
     width: usize,
     height: usize,
     pixels: &[u8],
 ) -> Result<(), CaptureError> {
-    let mut out = format!("P5\n{width} {height}\n255\n").into_bytes();
-    out.extend_from_slice(pixels);
-    fs::write(path, out)?;
-    Ok(())
+    write_pgm_u8_with_force(path, width, height, pixels, false)
 }
 
-/// Write a 12-bit ASCII PGM (P2, maxval 4095) image.
+/// Write an 8-bit binary PGM (P5) image (`0600` permissions, no symlink following).
+pub fn write_pgm_u8_with_force(
+    path: &Path,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+    force: bool,
+) -> Result<(), CaptureError> {
+    let mut out = Zeroizing::new(format!("P5\n{width} {height}\n255\n").into_bytes());
+    out.extend_from_slice(pixels);
+    write_biometric_file(path, &out, force)
+}
+
+/// Write a 12-bit ASCII PGM (P2, maxval 4095) image (`0600` permissions, no symlink following, no overwrite).
 pub fn write_pgm_u12(
     path: &Path,
     width: usize,
     height: usize,
     pixels: &[u16],
 ) -> Result<(), CaptureError> {
-    let mut out = format!("P2\n{width} {height}\n4095\n");
+    write_pgm_u12_with_force(path, width, height, pixels, false)
+}
+
+/// Write a 12-bit ASCII PGM (P2, maxval 4095) image (`0600` permissions, no symlink following).
+pub fn write_pgm_u12_with_force(
+    path: &Path,
+    width: usize,
+    height: usize,
+    pixels: &[u16],
+    force: bool,
+) -> Result<(), CaptureError> {
+    let mut out = Zeroizing::new(format!("P2\n{width} {height}\n4095\n"));
     for row in pixels.chunks(width) {
         for &px in row {
             out.push_str(&format!("{px:4} "));
         }
         out.push('\n');
     }
-    fs::write(path, out)?;
-    Ok(())
+    write_biometric_file(path, out.as_bytes(), force)
 }
 
 #[cfg(test)]
@@ -531,8 +605,12 @@ mod tests {
         let mut raw = [0u8; FDT_BASE_LEN];
         raw[0] = 0x24;
         raw[1] = 0x01; // 0x0124 -> (0x0124 * 0x80) | 0x0092 = 0x9292
-        let base = generate_fdt_base(&raw);
+        let base = generate_fdt_base(&raw).unwrap();
         assert_eq!(u16::from_le_bytes([base[0], base[1]]), 0x9292);
+        assert!(matches!(
+            generate_fdt_base(&raw[..10]),
+            Err(CaptureError::InvalidFdtData(10))
+        ));
     }
 
     #[test]
@@ -605,11 +683,23 @@ mod tests {
         let dir = std::env::temp_dir();
         let p8 = dir.join("goodix_533c_test_u8.pgm");
         let p12 = dir.join("goodix_533c_test_u12.pgm");
+        let _ = fs::remove_file(&p8);
+        let _ = fs::remove_file(&p12);
 
         write_pgm_u8(&p8, 2, 2, &[0, 85, 170, 255]).unwrap();
         let bytes = fs::read(&p8).unwrap();
         assert!(bytes.starts_with(b"P5\n2 2\n255\n"));
         assert_eq!(&bytes[bytes.len() - 4..], &[0, 85, 170, 255]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&p8).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Without --force, existing file must be refused.
+        assert!(write_pgm_u8(&p8, 2, 2, &[1, 2, 3, 4]).is_err());
+        // With --force, existing regular file can be overwritten.
+        write_pgm_u8_with_force(&p8, 2, 2, &[1, 2, 3, 4], true).unwrap();
         let _ = fs::remove_file(&p8);
 
         write_pgm_u12(&p12, 2, 1, &[12, 4095]).unwrap();
@@ -617,5 +707,21 @@ mod tests {
         assert!(text.starts_with("P2\n2 1\n4095\n"));
         assert!(text.contains("4095"));
         let _ = fs::remove_file(&p12);
+
+        // Pre-existing symlink target must be refused even with force=true.
+        #[cfg(unix)]
+        {
+            let target = dir.join("goodix_533c_symlink_target.pgm");
+            let link = dir.join("goodix_533c_symlink.pgm");
+            let _ = fs::remove_file(&link);
+            let _ = fs::remove_file(&target);
+            fs::write(&target, b"keep").unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(write_pgm_u8(&link, 1, 1, &[0]).is_err());
+            assert!(write_pgm_u8_with_force(&link, 1, 1, &[0], true).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"keep");
+            let _ = fs::remove_file(&link);
+            let _ = fs::remove_file(&target);
+        }
     }
 }

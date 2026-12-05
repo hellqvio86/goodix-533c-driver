@@ -16,9 +16,9 @@ struct _FpiDeviceGoodix533c
 {
   FpImageDevice     parent;
   Goodix533cHandle *handle;
-  GThread          *capture_thread;
+  GThread          *worker_thread;
   gint              stop_requested;
-  gint              need_finger_up;
+  gint              generation;
 };
 
 G_DECLARE_FINAL_TYPE (FpiDeviceGoodix533c, fpi_device_goodix533c, FPI,
@@ -33,28 +33,32 @@ static const FpIdEntry id_table[] = {
 typedef struct
 {
   FpImageDevice *dev;
+  gint           generation;
   FpImage       *img;
+  gboolean       finger_off;
   GError        *err;
-} CaptureResult;
+} WorkerResult;
 
 static void
-join_capture_thread (FpiDeviceGoodix533c *self)
+join_worker_thread (FpiDeviceGoodix533c *self)
 {
-  if (self->capture_thread)
+  g_atomic_int_inc (&self->generation);
+  if (self->worker_thread)
     {
       g_atomic_int_set (&self->stop_requested, 1);
-      g_thread_join (self->capture_thread);
-      self->capture_thread = NULL;
+      g_thread_join (self->worker_thread);
+      self->worker_thread = NULL;
     }
 }
 
 static gboolean
-deliver_capture_idle (gpointer user_data)
+deliver_worker_idle (gpointer user_data)
 {
-  CaptureResult *res = user_data;
+  WorkerResult *res = user_data;
   FpiDeviceGoodix533c *self = FPI_DEVICE_GOODIX533C (res->dev);
 
-  if (!g_atomic_int_get (&self->stop_requested))
+  if (!g_atomic_int_get (&self->stop_requested) &&
+      g_atomic_int_get (&self->generation) == res->generation)
     {
       if (res->err)
         {
@@ -66,6 +70,9 @@ deliver_capture_idle (gpointer user_data)
           fpi_image_device_report_finger_status (res->dev, TRUE);
           fpi_image_device_image_captured (res->dev, res->img);
           res->img = NULL;
+        }
+      else if (res->finger_off)
+        {
           fpi_image_device_report_finger_status (res->dev, FALSE);
         }
     }
@@ -78,6 +85,7 @@ deliver_capture_idle (gpointer user_data)
 }
 
 #define GOODIX533C_SCALE 2
+#define GOODIX533C_POLL_SLICE_MS 200
 
 static FpImage *
 upscale_bilinear_2x (const guint8 *src, guint src_w, guint src_h)
@@ -120,7 +128,8 @@ upscale_bilinear_2x (const guint8 *src, guint src_w, guint src_h)
         }
     }
 
-  img->ppmm = 19.685; /* 500 DPI for NBIS mindtct */
+  /* 2x upscale of ~250 dpi native sensor -> ~500 dpi (19.685 px/mm) for NBIS mindtct. */
+  img->ppmm = 19.685;
   img->flags = FPI_IMAGE_PARTIAL;
   return img;
 }
@@ -130,46 +139,78 @@ capture_thread_func (gpointer user_data)
 {
   FpImageDevice *dev = user_data;
   FpiDeviceGoodix533c *self = FPI_DEVICE_GOODIX533C (dev);
+  const gint gen = g_atomic_int_get (&self->generation);
   const guint width = goodix_533c_width ();
   const guint height = goodix_533c_height ();
   const gsize frame_len = (gsize) width * (gsize) height;
   g_autofree guint8 *buf = g_malloc (frame_len);
 
-  if (g_atomic_int_get (&self->need_finger_up))
-    {
-      for (int tries = 0; tries < 6 && !g_atomic_int_get (&self->stop_requested); tries++)
-        {
-          int32_t up_rc = goodix_533c_wait_finger_up (self->handle, 500);
-          if (up_rc != GOODIX_533C_ERR_TIMEOUT)
-            break;
-        }
-      g_atomic_int_set (&self->need_finger_up, 0);
-    }
-
   while (!g_atomic_int_get (&self->stop_requested))
     {
-      int32_t rc = goodix_533c_capture (self->handle, 500, buf, frame_len);
+      int32_t rc = goodix_533c_capture (self->handle, GOODIX533C_POLL_SLICE_MS, buf, frame_len);
 
       if (rc == GOODIX_533C_ERR_TIMEOUT)
         continue;
 
-      CaptureResult *res = g_new0 (CaptureResult, 1);
+      WorkerResult *res = g_new0 (WorkerResult, 1);
       res->dev = g_object_ref (dev);
+      res->generation = gen;
 
       if (rc == GOODIX_533C_OK)
         {
-          g_atomic_int_set (&self->need_finger_up, 1);
           res->img = upscale_bilinear_2x (buf, width, height);
-          g_idle_add (deliver_capture_idle, res);
+          explicit_bzero (buf, frame_len);
+          g_idle_add (deliver_worker_idle, res);
+          break;
+        }
+      else
+        {
+          explicit_bzero (buf, frame_len);
+          res->err = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                               "goodix_533c_capture failed (%d): %s",
+                                               rc,
+                                               goodix_533c_last_error ());
+          g_idle_add (deliver_worker_idle, res);
+          break;
+        }
+    }
+
+  explicit_bzero (buf, frame_len);
+  g_object_unref (dev);
+  return NULL;
+}
+
+static gpointer
+finger_off_thread_func (gpointer user_data)
+{
+  FpImageDevice *dev = user_data;
+  FpiDeviceGoodix533c *self = FPI_DEVICE_GOODIX533C (dev);
+  const gint gen = g_atomic_int_get (&self->generation);
+
+  while (!g_atomic_int_get (&self->stop_requested))
+    {
+      int32_t rc = goodix_533c_wait_finger_up (self->handle, GOODIX533C_POLL_SLICE_MS);
+
+      if (rc == GOODIX_533C_ERR_TIMEOUT)
+        continue;
+
+      WorkerResult *res = g_new0 (WorkerResult, 1);
+      res->dev = g_object_ref (dev);
+      res->generation = gen;
+
+      if (rc == GOODIX_533C_OK)
+        {
+          res->finger_off = TRUE;
+          g_idle_add (deliver_worker_idle, res);
           break;
         }
       else
         {
           res->err = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
-                                               "goodix_533c_capture failed (%d): %s",
+                                               "goodix_533c_wait_finger_up failed (%d): %s",
                                                rc,
                                                goodix_533c_last_error ());
-          g_idle_add (deliver_capture_idle, res);
+          g_idle_add (deliver_worker_idle, res);
           break;
         }
     }
@@ -207,7 +248,7 @@ dev_close (FpImageDevice *dev)
 {
   FpiDeviceGoodix533c *self = FPI_DEVICE_GOODIX533C (dev);
 
-  join_capture_thread (self);
+  join_worker_thread (self);
 
   if (self->handle)
     {
@@ -223,9 +264,8 @@ dev_activate (FpImageDevice *dev)
 {
   FpiDeviceGoodix533c *self = FPI_DEVICE_GOODIX533C (dev);
 
-  join_capture_thread (self);
+  join_worker_thread (self);
   g_atomic_int_set (&self->stop_requested, 0);
-  g_atomic_int_set (&self->need_finger_up, 0);
   fpi_image_device_activate_complete (dev, NULL);
 }
 
@@ -236,15 +276,23 @@ dev_change_state (FpImageDevice *dev, FpiImageDeviceState state)
 
   if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON)
     {
-      join_capture_thread (self);
+      join_worker_thread (self);
       g_atomic_int_set (&self->stop_requested, 0);
-      self->capture_thread = g_thread_new ("goodix533c-cap",
-                                           capture_thread_func,
-                                           g_object_ref (dev));
+      self->worker_thread = g_thread_new ("goodix533c-cap",
+                                          capture_thread_func,
+                                          g_object_ref (dev));
+    }
+  else if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF)
+    {
+      join_worker_thread (self);
+      g_atomic_int_set (&self->stop_requested, 0);
+      self->worker_thread = g_thread_new ("goodix533c-up",
+                                          finger_off_thread_func,
+                                          g_object_ref (dev));
     }
   else if (state == FPI_IMAGE_DEVICE_STATE_INACTIVE)
     {
-      join_capture_thread (self);
+      join_worker_thread (self);
     }
 }
 
@@ -253,8 +301,7 @@ dev_deactivate (FpImageDevice *dev)
 {
   FpiDeviceGoodix533c *self = FPI_DEVICE_GOODIX533C (dev);
 
-  join_capture_thread (self);
-  g_atomic_int_set (&self->need_finger_up, 0);
+  join_worker_thread (self);
   fpi_image_device_deactivate_complete (dev, NULL);
 }
 
@@ -262,9 +309,9 @@ static void
 fpi_device_goodix533c_init (FpiDeviceGoodix533c *self)
 {
   self->handle = NULL;
-  self->capture_thread = NULL;
+  self->worker_thread = NULL;
   self->stop_requested = 0;
-  self->need_finger_up = 0;
+  self->generation = 0;
 }
 
 static void

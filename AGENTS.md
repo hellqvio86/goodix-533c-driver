@@ -8,7 +8,7 @@ Open-source **Rust** Linux driver, CLI, C-ABI shared library (`libgoodix_533c.so
 
 ## 2. Non-Negotiable Safety Guardrails
 
-- **Hardware flash safety**: NEVER send firmware-update (`McuUpdate*` / `0xe0` / `0xf0`) or PSK-overwrite (`PresetPskWrite*` / `0xa4`) commands to live hardware without explicit user approval. This driver is read-only against sensor flash and verifies the factory all-zero PSK hash before starting TLS.
+- **Hardware flash safety**: NEVER send flash-erase (`0xa4` `MCU_ERASE_APP`), PSK-write (`0xe0` `PRESET_PSK_WRITE_R`), firmware-update (`0xf0` `WRITE_FIRMWARE`), or sensor-register-write (`0x80`) commands to live hardware without explicit user approval. `encode_mcu_message` enforces `ALLOWED_OPCODES` in code (`src/protocol.rs`); see [notes/protocol.md](notes/protocol.md) for the authoritative opcode table. This driver is read-only against sensor flash and verifies the factory all-zero PSK hash (`0xe4`) before starting TLS.
 - **No proprietary blobs**: NEVER commit vendor `.deb`, `.so`, firmware dumps, or reverse-engineered binaries. Keep local scratch inspection files inside gitignored `blob/`.
 - **Clean-room documentation**: Keep protocol specifications self-contained in `notes/protocol.md` so future work does not depend on proprietary binaries.
 
