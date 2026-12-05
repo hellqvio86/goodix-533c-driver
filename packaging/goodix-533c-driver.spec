@@ -69,6 +69,9 @@ fi
 %{_licensedir}/%{name}/LICENSE
 
 %changelog
+* Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.3.4-1
+- Bundle patched libfprint-2.so.2.0.0 in /usr/lib64/goodix-533c/ with /etc/ld.so.conf.d/ override so a single dnf install enables fprintd without conflicting with Fedora's libfprint RPM
+
 * Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.3.3-1
 - Pin container base image digests, publish CycloneDX 1.5 SBOM, BUILD_METADATA.json, and GitHub SLSA build provenance attestations
 
