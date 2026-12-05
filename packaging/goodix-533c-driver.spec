@@ -44,5 +44,8 @@ fi
 %{_licensedir}/%{name}/LICENSE
 
 %changelog
+* Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.1.1-1
+- Migrate USB transport to nusb 0.2 and bump to v0.1.1
+
 * Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.1.0-1
 - Initial Fedora 45 RPM package for Goodix 27c6:533c Rust driver

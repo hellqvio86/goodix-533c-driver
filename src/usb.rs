@@ -1,15 +1,11 @@
-//! Pure-Rust USB bulk transport for Goodix 53xc sensors over `nusb`.
+//! Pure-Rust USB bulk transport for Goodix 53xc sensors over `nusb` 0.2.
 
+use std::cell::RefCell;
 use std::fmt;
-use std::future::Future;
-use std::pin::pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use nusb::transfer::{RequestBuffer, TransferError};
-use nusb::{Device, Interface};
+use nusb::transfer::{Buffer, Bulk, In, Out, TransferError};
+use nusb::{Device, Endpoint, Interface, MaybeFuture};
 
 use crate::protocol::{
     self, Ack, CMD_ACK, CMD_FIRMWARE_VERSION, CMD_MCU_GET_IMAGE, CMD_MCU_SWITCH_TO_FDT_DOWN,
@@ -57,7 +53,10 @@ impl From<nusb::Error> for UsbError {
 
 impl From<TransferError> for UsbError {
     fn from(value: TransferError) -> Self {
-        Self::Transfer(value)
+        match value {
+            TransferError::Cancelled => Self::Timeout,
+            other => Self::Transfer(other),
+        }
     }
 }
 
@@ -67,54 +66,30 @@ impl From<ProtocolError> for UsbError {
     }
 }
 
-struct ThreadWaker(Thread);
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-fn block_on_timeout<F: Future>(future: F, timeout: Duration) -> Option<F::Output> {
-    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut future = pin!(future);
-    let deadline = Instant::now() + timeout;
-    loop {
-        match future.as_mut().poll(&mut cx) {
-            Poll::Ready(val) => return Some(val),
-            Poll::Pending => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return None;
-                }
-                thread::park_timeout(deadline - now);
-            }
-        }
-    }
-}
-
 pub struct GoodixUsb {
     _device: Device,
-    interface: Interface,
+    _interface: Interface,
+    ep_out: RefCell<Endpoint<Bulk, Out>>,
+    ep_in: RefCell<Endpoint<Bulk, In>>,
 }
 
 impl GoodixUsb {
     /// Open the first connected Goodix 53xc sensor and claim interface 0.
     pub fn open_first() -> Result<Self, UsbError> {
-        let info = nusb::list_devices()?
+        let info = nusb::list_devices()
+            .wait()?
             .find(|d| d.vendor_id() == GOODIX_VID && SUPPORTED_PIDS.contains(&d.product_id()))
             .ok_or(UsbError::NotFound)?;
 
-        let device = info.open()?;
-        let interface = device.claim_interface(INTERFACE_NUMBER)?;
+        let device = info.open().wait()?;
+        let interface = device.claim_interface(INTERFACE_NUMBER).wait()?;
+        let ep_out = interface.endpoint::<Bulk, Out>(EP_OUT)?;
+        let ep_in = interface.endpoint::<Bulk, In>(EP_IN)?;
         let usb = Self {
             _device: device,
-            interface,
+            _interface: interface,
+            ep_out: RefCell::new(ep_out),
+            ep_in: RefCell::new(ep_in),
         };
         usb.empty_buffer();
         Ok(usb)
@@ -127,40 +102,25 @@ impl GoodixUsb {
 
     /// Write raw bytes in 64-byte bulk OUT transfers.
     pub fn write_raw(&self, data: &[u8]) -> Result<(), UsbError> {
-        let mut queue = self.interface.bulk_out_queue(EP_OUT);
+        let mut ep = self.ep_out.borrow_mut();
         for chunk in data.chunks(USB_CHUNK_SIZE) {
             let mut buf = Vec::with_capacity(USB_CHUNK_SIZE);
             buf.extend_from_slice(chunk);
             if buf.len() < USB_CHUNK_SIZE {
                 buf.resize(USB_CHUNK_SIZE, 0);
             }
-            queue.submit(buf);
-            match block_on_timeout(queue.next_complete(), DEFAULT_TIMEOUT) {
-                Some(completion) => {
-                    completion.status?;
-                }
-                None => {
-                    queue.cancel_all();
-                    let _ = block_on_timeout(queue.next_complete(), Duration::from_millis(200));
-                    return Err(UsbError::Timeout);
-                }
-            }
+            ep.transfer_blocking(Buffer::from(buf), DEFAULT_TIMEOUT)
+                .into_result()?;
         }
         Ok(())
     }
 
     /// Read one bulk IN transfer from EP 3 IN with timeout.
     pub fn read_raw_timeout(&self, timeout: Duration) -> Result<Vec<u8>, UsbError> {
-        let mut queue = self.interface.bulk_in_queue(EP_IN);
-        queue.submit(RequestBuffer::new(READ_BUFFER_SIZE));
-        match block_on_timeout(queue.next_complete(), timeout) {
-            Some(completion) => Ok(completion.into_result()?),
-            None => {
-                queue.cancel_all();
-                let _ = block_on_timeout(queue.next_complete(), Duration::from_millis(200));
-                Err(UsbError::Timeout)
-            }
-        }
+        let mut ep = self.ep_in.borrow_mut();
+        let buf = ep.allocate(READ_BUFFER_SIZE);
+        let completed = ep.transfer_blocking(buf, timeout).into_result()?;
+        Ok(completed.into_vec())
     }
 
     /// Read one bulk IN transfer with default timeout.
