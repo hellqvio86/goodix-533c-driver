@@ -13,6 +13,8 @@ RUN dnf install -y \
         pixman-devel \
         gobject-introspection-devel \
         nss-devel \
+        # Required by upstream libfprint drivers (e.g. uru4000), not by goodix-533c-driver
+        openssl-devel \
         systemd-devel \
         libgudev-devel \
         rust \
