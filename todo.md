@@ -163,13 +163,13 @@ Goal: usable with `fprintd` / PAM without proprietary Dell blob.
     present — also bus/address or unique id if possible.
   - Null-check and size-check all pointers; never panic across FFI boundary.
   - Consider `goodix_533c_open_path` / open-by-id for multi-device.
-- [ ] **F.2 `libfprint` driver / TOD plugin**
+- [x] **F.2 `libfprint` driver / TOD plugin**
   - Implement thin `FpImageDevice` (or TOD) that loads `libgoodix_533c.so`
     and drives open → capture → close.
   - Prefer upstreamable code; document exact Meson / packaging steps for
     Fedora 45 and Debian/Ubuntu.
 - [ ] **F.3 End-to-end verification checklist**
-  - [ ] `fprintd-list` shows the sensor
+  - [x] `fprintd-list` shows the sensor
   - [ ] `fprintd-enroll` succeeds repeatedly
   - [ ] `fprintd-verify` succeeds / fails correctly
   - [ ] Lock screen / PAM login works after suspend/resume

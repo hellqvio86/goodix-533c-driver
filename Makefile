@@ -1,7 +1,7 @@
 CONTAINER_TOOL ?= docker
 FEDORA_VERSION ?= 45
 
-.PHONY: fmt fmt-check lint test check build release rpm deb packages clean
+.PHONY: fmt fmt-check lint test check build release rpm deb packages libfprint-fedora clean
 
 fmt:
 	cargo fmt
@@ -39,6 +39,14 @@ deb:
 		-f packaging/Dockerfile.deb .
 
 packages: rpm deb
+
+libfprint-fedora:
+	mkdir -p dist/libfprint
+	$(CONTAINER_TOOL) build \
+		--build-arg FEDORA_VERSION=$(FEDORA_VERSION) \
+		--target export \
+		--output type=local,dest=dist/libfprint \
+		-f packaging/Dockerfile.libfprint-fedora .
 
 clean:
 	cargo clean
