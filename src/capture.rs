@@ -284,9 +284,9 @@ pub fn calibrate<T: GoodixTransport>(
         calib.fdt_base_manual = base;
     }
 
-    // Background frame (no finger) captured at the same DAC as finger frames so the
-    // 2x2 ADC fixed-pattern offset cancels cleanly during background subtraction.
-    let bg = capture_raw_frame(usb, tls, true, false, calib.dac_h)?;
+    // Background frame (no finger) must use dac_l (dac_h saturates ~95% of pixels at 4095
+    // when no finger is present). Residual 4x4 channel offset is equalized in normalization.
+    let bg = capture_raw_frame(usb, tls, true, false, calib.dac_l)?;
     Ok(bg)
 }
 
@@ -307,21 +307,35 @@ pub fn wait_and_capture_finger<T: GoodixTransport>(
     capture_raw_frame(usb, tls, true, true, calib.dac_h)
 }
 
-/// Subtract background frame, remove the GF5288 4x4 readout fixed-pattern offset,
-/// contrast-stretch to 8-bit grayscale, and invert so ridges are dark on a light
-/// background (the polarity expected by libfprint / NBIS mindtct).
+/// Normalize a captured sensor frame to 8-bit grayscale for viewing/matching.
+///
+/// For full `108x88` GF5288 frames:
+/// 1. Equalizes the 4x4 readout channel offsets directly on the 12-bit finger frame
+///    (avoiding saturated `dac_h` or mismatched `dac_l` background vignettes).
+/// 2. Subtracts a local 17x17 box mean (high-pass filter, radius 8) to remove spatial
+///    vignetting, uneven finger pressure, and thermal drift.
+/// 3. Contrast-stretches interior pixels (2nd..98th percentile) and inverts so ridges
+///    are dark on a light background (NBIS `mindtct` polarity).
 pub fn normalize_with_background(frame: &[u16], background: &[u16]) -> Vec<u8> {
-    let mut diffs: Vec<i32> = frame
-        .iter()
-        .zip(background.iter())
-        .map(|(&f, &b)| f as i32 - b as i32)
-        .collect();
-    if diffs.is_empty() {
+    if frame.is_empty() {
         return Vec::new();
     }
 
-    if diffs.len() == SENSOR_PIXELS {
-        // Equalize the 4x4 sub-grid readout channel offsets using interior pixels.
+    let mut work: Vec<i32> = if frame.len() == SENSOR_PIXELS {
+        frame.iter().map(|&f| f as i32).collect()
+    } else {
+        frame
+            .iter()
+            .zip(background.iter())
+            .map(|(&f, &b)| f as i32 - b as i32)
+            .collect()
+    };
+    if work.is_empty() {
+        return Vec::new();
+    }
+
+    if work.len() == SENSOR_PIXELS {
+        // 1. Equalize the 4x4 sub-grid readout channel offsets using interior pixels.
         let mut sums = [[0i64; 4]; 4];
         let mut counts = [[0i64; 4]; 4];
         let mut total_sum = 0i64;
@@ -329,7 +343,7 @@ pub fn normalize_with_background(frame: &[u16], background: &[u16]) -> Vec<u8> {
         for y in 6..(SENSOR_HEIGHT - 6) {
             let row = y * SENSOR_WIDTH;
             for x in 6..(SENSOR_WIDTH - 6) {
-                let v = diffs[row + x] as i64;
+                let v = work[row + x] as i64;
                 sums[y % 4][x % 4] += v;
                 counts[y % 4][x % 4] += 1;
                 total_sum += v;
@@ -347,20 +361,49 @@ pub fn normalize_with_background(frame: &[u16], background: &[u16]) -> Vec<u8> {
         for y in 0..SENSOR_HEIGHT {
             let row = y * SENSOR_WIDTH;
             for x in 0..SENSOR_WIDTH {
-                diffs[row + x] -= offsets[y % 4][x % 4];
+                work[row + x] -= offsets[y % 4][x % 4];
             }
         }
+
+        // 2. Local high-pass filter (subtract 17x17 local box mean, radius 8) using
+        // a summed-area table for O(W*H) speed.
+        const R: usize = 8;
+        let stride = SENSOR_WIDTH + 1;
+        let mut sat = vec![0i64; (SENSOR_HEIGHT + 1) * stride];
+        for y in 0..SENSOR_HEIGHT {
+            let mut row_sum = 0i64;
+            for x in 0..SENSOR_WIDTH {
+                row_sum += work[y * SENSOR_WIDTH + x] as i64;
+                sat[(y + 1) * stride + (x + 1)] = sat[y * stride + (x + 1)] + row_sum;
+            }
+        }
+        let mut hp = vec![0i32; SENSOR_PIXELS];
+        for y in 0..SENSOR_HEIGHT {
+            let y0 = y.saturating_sub(R);
+            let y1 = (y + R + 1).min(SENSOR_HEIGHT);
+            for x in 0..SENSOR_WIDTH {
+                let x0 = x.saturating_sub(R);
+                let x1 = (x + R + 1).min(SENSOR_WIDTH);
+                let area_sum =
+                    sat[y1 * stride + x1] - sat[y0 * stride + x1] - sat[y1 * stride + x0]
+                        + sat[y0 * stride + x0];
+                let count = ((y1 - y0) * (x1 - x0)) as i64;
+                let local_mean = (area_sum / count.max(1)) as i32;
+                hp[y * SENSOR_WIDTH + x] = work[y * SENSOR_WIDTH + x] - local_mean;
+            }
+        }
+        work = hp;
     }
 
-    let mut sample: Vec<i32> = if diffs.len() == SENSOR_PIXELS {
+    let mut sample: Vec<i32> = if work.len() == SENSOR_PIXELS {
         let mut interior = Vec::with_capacity((SENSOR_WIDTH - 4) * (SENSOR_HEIGHT - 4));
         for y in 2..(SENSOR_HEIGHT - 2) {
             let row = y * SENSOR_WIDTH;
-            interior.extend_from_slice(&diffs[row + 2..row + SENSOR_WIDTH - 2]);
+            interior.extend_from_slice(&work[row + 2..row + SENSOR_WIDTH - 2]);
         }
         interior
     } else {
-        diffs.clone()
+        work.clone()
     };
     sample.sort_unstable();
 
@@ -370,8 +413,7 @@ pub fn normalize_with_background(frame: &[u16], background: &[u16]) -> Vec<u8> {
     let hi = sample[hi_idx];
     let span = (hi - lo).max(1);
 
-    diffs
-        .into_iter()
+    work.into_iter()
         .map(|v| {
             let norm = (((v.clamp(lo, hi) - lo) * 255) / span) as u8;
             255u8.saturating_sub(norm)

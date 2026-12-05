@@ -51,6 +51,9 @@ fi
 %{_licensedir}/%{name}/LICENSE
 
 %changelog
+* Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.3.1-1
+- Add 17x17 local high-pass filter (summed-area table) on 4x4-equalized 12-bit finger frames to eliminate spatial vignette/pressure drift; fix libfprint deactivate-while-not-idle warning by waiting for finger-up at next AWAIT_FINGER_ON
+
 * Sat Dec 05 2026 Olof Hellqvist <olof.hellqvist@gmail.com> - 0.3.0-1
 - Replace OpenSSL with pure-Rust TLS 1.2 PSK (TLS_PSK_WITH_AES_128_CBC_SHA256) using RustCrypto; zero libssl/openssl-devel dependency
 
