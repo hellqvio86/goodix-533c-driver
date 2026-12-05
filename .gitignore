@@ -1,0 +1,13 @@
+# Proprietary vendor binaries / extracted blobs (do not commit)
+blob/
+*.deb
+*.so
+*.so.*
+*.tar.*
+
+# Build artifacts
+build/
+*.o
+*.a
+.cache/
+compile_commands.json
