@@ -39,13 +39,13 @@ Goal: Produce a complete, self-contained protocol spec in `notes/protocol.md` be
 - [x] **1.2 Packet framing & transport**: Disassemble `IoHubMcuSendCmd2`, `McuRecvPackageStub`, and `IoHubWriteTls` in the local `.so` to document:
   - Outer USB chunking (64-byte bulk packets, continuation headers, padding)
   - Inner MCU command envelope (command byte, payload length, checksum/CRC, ACK format)
-- [ ] **1.3 Read-only MCU commands**: Extract command IDs and request/response layouts for:
+- [x] **1.3 Read-only MCU commands**: Extract command IDs and request/response layouts for:
   - NOP / ping / reset
   - Firmware version / chip ID / sensor type (`sensor type = %d`)
   - TLS status (`McuGetTlsStatusStub`)
   - PSK read/status (`PresetPskReadR`, `PresetPskReadG`, `PresetPskIsValidR`, `PresetPskIsVaildG`)
   - Sleep / power state (`McuSwitchToSleepModeStub`, `McuSetDrvStateStub`)
-- [ ] **1.4 TLS-PSK session**: Disassemble `PskUnify.c` (`GeneratePsk`, `McuProcessPskStub`, `McuStartTlsStub`, `McuStopTlsStub`) to document:
+- [x] **1.4 TLS-PSK session**: Disassemble `PskUnify.c` (`GeneratePsk`, `McuProcessPskStub`, `McuStartTlsStub`, `McuStopTlsStub`) to document:
   - Whether the MCU acts as TLS client or TLS server
   - TLS version & cipher suite(s)
   - PSK derivation / default key / sealing behavior (especially how non-SGX Linux handles `PskUnify.c`)
@@ -66,7 +66,7 @@ Goal: Talk to `27c6:533c` safely using read-only commands in pure Rust.
 - [x] **2.2 USB transport (`src/usb.rs`)**:
   - Implement `GoodixUsb` wrapper around `nusb` (claim interface 0, bulk OUT `0x01`, bulk IN `0x83`, configurable timeouts, clean release)
   - Support sending MCU commands and reading ACK + response packets
-- [ ] **2.3 Read-only CLI (`goodix-533c-driver info`)**:
+- [x] **2.3 Read-only CLI (`goodix-533c-driver info`)**:
   - Query firmware version, sensor/chip info, and PSK/TLS status from live `27c6:533c`
   - Verify repeatable execution without hanging the USB device
 
@@ -76,10 +76,10 @@ Goal: Talk to `27c6:533c` safely using read-only commands in pure Rust.
 
 Goal: Establish an authenticated TLS-PSK channel with the `27c6:533c` MCU.
 
-- [ ] **3.1 TLS-PSK engine**:
+- [x] **3.1 TLS-PSK engine**:
   - Evaluate Rust TLS-PSK options (e.g., `mbedtls`, `openssl`, or a minimal focused TLS 1.2 PSK implementation matching the MCU's exact cipher suite)
   - Wire TLS record I/O over the Goodix `IoHubWriteTls` / `McuRecvPackageStub` transport
-- [ ] **3.2 Live handshake test**:
+- [x] **3.2 Live handshake test**:
   - Add `goodix-533c-driver tls-test` CLI command
   - Verify full TLS-PSK handshake succeeds against `27c6:533c`
 

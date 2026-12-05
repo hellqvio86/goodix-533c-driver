@@ -11,3 +11,4 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 nusb = "0.1"
+openssl = "0.10"

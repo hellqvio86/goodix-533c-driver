@@ -1,0 +1,212 @@
+//! In-process TLS 1.2 PSK server for Goodix 53xc (`GM168SEC_APP_13016`) over USB.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::time::Duration;
+
+use openssl::ssl::{HandshakeError, SslAcceptor, SslMethod, SslStream, SslVersion};
+
+use crate::protocol::{
+    self, CMD_REQUEST_TLS_CONNECTION, FLAGS_TLS_HANDSHAKE, ProtocolError, USB_CHUNK_SIZE,
+};
+use crate::usb::{GoodixUsb, UsbError};
+
+/// Default all-zero 32-byte PSK provisioned on Goodix 53xc devices.
+pub const DEFAULT_PSK: [u8; 32] = [0u8; 32];
+
+/// SHA-256 of `DEFAULT_PSK`, returned by `preset_psk_read(0xbb020001, 32, 0)`.
+pub const DEFAULT_PSK_SHA256: [u8; 32] = [
+    0x66, 0x68, 0x7a, 0xad, 0xf8, 0x62, 0xbd, 0x77, 0x6c, 0x8f, 0xc1, 0x8b, 0x8e, 0x9f, 0x8e, 0x20,
+    0x08, 0x97, 0x14, 0x85, 0x6e, 0xe2, 0x33, 0xb3, 0x90, 0x2a, 0x59, 0x1d, 0x0d, 0x5f, 0x29, 0x25,
+];
+
+#[derive(Debug)]
+pub enum TlsError {
+    Usb(UsbError),
+    OpenSsl(openssl::error::ErrorStack),
+    Handshake(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for TlsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usb(err) => write!(f, "USB error during TLS: {err}"),
+            Self::OpenSsl(err) => write!(f, "OpenSSL error: {err}"),
+            Self::Handshake(msg) => write!(f, "TLS-PSK handshake failed: {msg}"),
+            Self::Io(err) => write!(f, "TLS I/O error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for TlsError {}
+
+impl From<UsbError> for TlsError {
+    fn from(value: UsbError) -> Self {
+        Self::Usb(value)
+    }
+}
+
+impl From<openssl::error::ErrorStack> for TlsError {
+    fn from(value: openssl::error::ErrorStack) -> Self {
+        Self::OpenSsl(value)
+    }
+}
+
+impl From<io::Error> for TlsError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+/// In-memory duplex buffer used as the OpenSSL transport BIO.
+#[derive(Debug, Default)]
+struct MemBio {
+    incoming: VecDeque<u8>,
+    outgoing: Vec<u8>,
+}
+
+impl Read for MemBio {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.incoming.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "no TLS data yet"));
+        }
+        let n = buf.len().min(self.incoming.len());
+        for slot in buf.iter_mut().take(n) {
+            *slot = self.incoming.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+}
+
+impl Write for MemBio {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.outgoing.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct GoodixTlsSession {
+    stream: SslStream<MemBio>,
+}
+
+impl GoodixTlsSession {
+    /// Perform the Goodix TLS-PSK handshake over `usb` (MCU is TLS client, host is TLS server).
+    pub fn connect(usb: &GoodixUsb, psk: [u8; 32]) -> Result<Self, TlsError> {
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
+        builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+        builder.set_max_proto_version(Some(SslVersion::TLS1_2))?;
+        builder.set_cipher_list("PSK:@SECLEVEL=0")?;
+        builder.set_psk_server_callback(move |_ssl, _identity, psk_out| {
+            let n = psk.len().min(psk_out.len());
+            psk_out[..n].copy_from_slice(&psk[..n]);
+            Ok(n)
+        });
+        let acceptor = builder.build();
+
+        // 1. Tell MCU to initiate TLS connection (0xd0), verify ACK, then read ClientHello in 0xb0 pack.
+        let pkt = protocol::encode_mcu_usb_packet(CMD_REQUEST_TLS_CONNECTION, &[0x00, 0x00], true)
+            .map_err(UsbError::Protocol)?;
+        usb.write_raw(&pkt)?;
+        let ack_msg = usb.read_mcu_message(true)?;
+        let ack = protocol::decode_ack(&ack_msg.payload).map_err(UsbError::Protocol)?;
+        if ack.command != CMD_REQUEST_TLS_CONNECTION {
+            return Err(UsbError::Protocol(ProtocolError::UnexpectedCommand {
+                expected: CMD_REQUEST_TLS_CONNECTION,
+                actual: ack.command,
+            })
+            .into());
+        }
+        let client_hello_pack = usb.read_pack_timeout(Duration::from_secs(2))?;
+        if client_hello_pack.flags != FLAGS_TLS_HANDSHAKE {
+            return Err(UsbError::Protocol(ProtocolError::UnexpectedFlags {
+                expected: FLAGS_TLS_HANDSHAKE,
+                actual: client_hello_pack.flags,
+            })
+            .into());
+        }
+
+        let mut bio = MemBio::default();
+        bio.incoming.extend(client_hello_pack.payload);
+
+        // 2. Drive the OpenSSL server handshake state machine over Goodix 0xb0 USB packs.
+        let mut handshake = acceptor.accept(bio);
+        loop {
+            match handshake {
+                Ok(mut stream) => {
+                    // Flush final Server ChangeCipherSpec + Finished to MCU if buffered.
+                    flush_tls_handshake_out(usb, stream.get_mut())?;
+                    std::thread::sleep(Duration::from_millis(10));
+                    return Ok(Self { stream });
+                }
+                Err(HandshakeError::WouldBlock(mut mid)) => {
+                    flush_tls_handshake_out(usb, mid.get_mut())?;
+                    let pack = usb.read_pack_timeout(Duration::from_secs(2))?;
+                    if pack.flags != FLAGS_TLS_HANDSHAKE {
+                        return Err(UsbError::Protocol(ProtocolError::UnexpectedFlags {
+                            expected: FLAGS_TLS_HANDSHAKE,
+                            actual: pack.flags,
+                        })
+                        .into());
+                    }
+                    mid.get_mut().incoming.extend(pack.payload);
+                    handshake = mid.handshake();
+                }
+                Err(HandshakeError::Failure(mid)) => {
+                    return Err(TlsError::Handshake(mid.error().to_string()));
+                }
+                Err(HandshakeError::SetupFailure(err)) => {
+                    return Err(TlsError::OpenSsl(err));
+                }
+            }
+        }
+    }
+
+    /// Return the negotiated TLS version and cipher name.
+    pub fn cipher_info(&self) -> String {
+        let ver = self.stream.ssl().version_str();
+        let cipher = self
+            .stream
+            .ssl()
+            .current_cipher()
+            .map(|c| c.name())
+            .unwrap_or("unknown");
+        format!("{ver} / {cipher}")
+    }
+
+    /// Feed an encrypted TLS Application Data record from the MCU and decrypt all plaintext bytes.
+    pub fn decrypt_record(&mut self, record: &[u8]) -> Result<Vec<u8>, TlsError> {
+        self.stream.get_mut().incoming.extend(record);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match self.stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(TlsError::Io(err)),
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn flush_tls_handshake_out(usb: &GoodixUsb, bio: &mut MemBio) -> Result<(), TlsError> {
+    if bio.outgoing.is_empty() {
+        return Ok(());
+    }
+    let data = std::mem::take(&mut bio.outgoing);
+    let mut packed =
+        protocol::encode_message_pack(FLAGS_TLS_HANDSHAKE, &data).map_err(UsbError::Protocol)?;
+    let rem = packed.len() % USB_CHUNK_SIZE;
+    if rem != 0 {
+        packed.resize(packed.len() + (USB_CHUNK_SIZE - rem), 0);
+    }
+    usb.write_raw(&packed)?;
+    Ok(())
+}
