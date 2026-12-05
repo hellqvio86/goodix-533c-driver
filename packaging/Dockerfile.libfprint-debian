@@ -1,4 +1,3 @@
-ARG LIBFPRINT_REF=v1.94.100
 FROM rust:1-bookworm AS builder
 
 RUN apt-get update \
@@ -32,9 +31,14 @@ RUN MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH)" \
     && install -D -m 0644 include/goodix_533c.h /usr/include/goodix_533c.h \
     && ldconfig
 
-ARG LIBFPRINT_REF=v1.94.100
+# Pinned upstream libfprint commit (v1.94.100 + tests/meson.build fix for -Dintrospection=false)
+ARG LIBFPRINT_COMMIT=e7d5dff00aec813df43ed8d13dcd5b5e6ee1ca9b
 RUN MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH)" \
-    && git clone --depth 1 --branch "${LIBFPRINT_REF}" https://gitlab.freedesktop.org/libfprint/libfprint.git /tmp/libfprint \
+    && mkdir -p /tmp/libfprint \
+    && git -C /tmp/libfprint init \
+    && git -C /tmp/libfprint remote add origin https://gitlab.freedesktop.org/libfprint/libfprint.git \
+    && git -C /tmp/libfprint fetch --depth 1 origin "${LIBFPRINT_COMMIT}" \
+    && git -C /tmp/libfprint checkout FETCH_HEAD \
     && python3 /src/libfprint/patch-libfprint.py /src/libfprint/goodix533c.c /tmp/libfprint \
     && meson setup /tmp/libfprint/build /tmp/libfprint \
         -Ddoc=false \
