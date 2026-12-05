@@ -284,8 +284,9 @@ pub fn calibrate<T: GoodixTransport>(
         calib.fdt_base_manual = base;
     }
 
-    // Background frame (no finger)
-    let bg = capture_raw_frame(usb, tls, true, false, calib.dac_l)?;
+    // Background frame (no finger) captured at the same DAC as finger frames so the
+    // 2x2 ADC fixed-pattern offset cancels cleanly during background subtraction.
+    let bg = capture_raw_frame(usb, tls, true, false, calib.dac_h)?;
     Ok(bg)
 }
 
@@ -301,22 +302,80 @@ pub fn wait_and_capture_finger<T: GoodixTransport>(
     fdt_req[1] = 0x01;
     fdt_req[2..].copy_from_slice(&calib.fdt_base_down);
     let _ = usb.fdt_down(&fdt_req, timeout)?;
+    // Allow the finger to settle flat on the sensor after initial FDT contact.
+    std::thread::sleep(Duration::from_millis(150));
     capture_raw_frame(usb, tls, true, true, calib.dac_h)
 }
 
-/// Subtract background frame and linear-stretch to 8-bit grayscale for viewing/matching.
+/// Subtract background frame, remove the GF5288 4x4 readout fixed-pattern offset,
+/// contrast-stretch to 8-bit grayscale, and invert so ridges are dark on a light
+/// background (the polarity expected by libfprint / NBIS mindtct).
 pub fn normalize_with_background(frame: &[u16], background: &[u16]) -> Vec<u8> {
-    let diffs: Vec<i32> = frame
+    let mut diffs: Vec<i32> = frame
         .iter()
         .zip(background.iter())
         .map(|(&f, &b)| f as i32 - b as i32)
         .collect();
-    let min = diffs.iter().copied().min().unwrap_or(0);
-    let max = diffs.iter().copied().max().unwrap_or(1);
-    let span = (max - min).max(1);
+    if diffs.is_empty() {
+        return Vec::new();
+    }
+
+    if diffs.len() == SENSOR_PIXELS {
+        // Equalize the 4x4 sub-grid readout channel offsets using interior pixels.
+        let mut sums = [[0i64; 4]; 4];
+        let mut counts = [[0i64; 4]; 4];
+        let mut total_sum = 0i64;
+        let mut total_count = 0i64;
+        for y in 6..(SENSOR_HEIGHT - 6) {
+            let row = y * SENSOR_WIDTH;
+            for x in 6..(SENSOR_WIDTH - 6) {
+                let v = diffs[row + x] as i64;
+                sums[y % 4][x % 4] += v;
+                counts[y % 4][x % 4] += 1;
+                total_sum += v;
+                total_count += 1;
+            }
+        }
+        let overall = total_sum / total_count.max(1);
+        let mut offsets = [[0i32; 4]; 4];
+        for dy in 0..4 {
+            for dx in 0..4 {
+                let mean = sums[dy][dx] / counts[dy][dx].max(1);
+                offsets[dy][dx] = (mean - overall) as i32;
+            }
+        }
+        for y in 0..SENSOR_HEIGHT {
+            let row = y * SENSOR_WIDTH;
+            for x in 0..SENSOR_WIDTH {
+                diffs[row + x] -= offsets[y % 4][x % 4];
+            }
+        }
+    }
+
+    let mut sample: Vec<i32> = if diffs.len() == SENSOR_PIXELS {
+        let mut interior = Vec::with_capacity((SENSOR_WIDTH - 4) * (SENSOR_HEIGHT - 4));
+        for y in 2..(SENSOR_HEIGHT - 2) {
+            let row = y * SENSOR_WIDTH;
+            interior.extend_from_slice(&diffs[row + 2..row + SENSOR_WIDTH - 2]);
+        }
+        interior
+    } else {
+        diffs.clone()
+    };
+    sample.sort_unstable();
+
+    let lo_idx = (sample.len() * 2) / 100;
+    let hi_idx = ((sample.len() * 98) / 100).min(sample.len() - 1);
+    let lo = sample[lo_idx];
+    let hi = sample[hi_idx];
+    let span = (hi - lo).max(1);
+
     diffs
         .into_iter()
-        .map(|v| (((v - min) * 255) / span) as u8)
+        .map(|v| {
+            let norm = (((v.clamp(lo, hi) - lo) * 255) / span) as u8;
+            255u8.saturating_sub(norm)
+        })
         .collect()
 }
 
@@ -430,11 +489,14 @@ mod tests {
         let frame = [100u16, 150, 200, 300];
         assert_eq!(
             normalize_with_background(&frame, &bg),
-            vec![0, 63, 127, 255]
+            vec![255, 192, 128, 0]
         );
 
         // Identical frames must not divide by zero
-        assert_eq!(normalize_with_background(&bg, &bg), vec![0, 0, 0, 0]);
+        assert_eq!(
+            normalize_with_background(&bg, &bg),
+            vec![255, 255, 255, 255]
+        );
     }
 
     #[test]

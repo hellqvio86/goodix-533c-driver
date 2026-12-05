@@ -170,8 +170,8 @@ Goal: usable with `fprintd` / PAM without proprietary Dell blob.
     Fedora 45 and Debian/Ubuntu.
 - [ ] **F.3 End-to-end verification checklist**
   - [x] `fprintd-list` shows the sensor
-  - [x] `fprintd-enroll` succeeds repeatedly (verified 3 fingers enrolled in KDE Plasma)
-  - [ ] `fprintd-verify` succeeds / fails correctly
+  - [x] `fprintd-enroll` succeeds repeatedly (verified multiple fingers enrolled in KDE Plasma & CLI)
+  - [x] `fprintd-verify` succeeds / fails correctly (verified live PAM / login matching)
   - [ ] Lock screen / PAM login works after suspend/resume
   - Record any kernel / udev / permission issues and fixes.
 

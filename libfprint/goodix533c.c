@@ -79,6 +79,54 @@ deliver_capture_idle (gpointer user_data)
   return G_SOURCE_REMOVE;
 }
 
+#define GOODIX533C_SCALE 2
+
+static FpImage *
+upscale_bilinear_2x (const guint8 *src, guint src_w, guint src_h)
+{
+  const guint dst_w = src_w * GOODIX533C_SCALE;
+  const guint dst_h = src_h * GOODIX533C_SCALE;
+  FpImage *img = fp_image_new ((gint) dst_w, (gint) dst_h);
+
+  for (guint y = 0; y < dst_h; y++)
+    {
+      gdouble sy = ((gdouble) y + 0.5) / GOODIX533C_SCALE - 0.5;
+      if (sy < 0.0)
+        sy = 0.0;
+      guint y0 = (guint) sy;
+      guint y1 = (y0 + 1 < src_h) ? (y0 + 1) : (src_h - 1);
+      gdouble fy = sy - (gdouble) y0;
+
+      for (guint x = 0; x < dst_w; x++)
+        {
+          gdouble sx = ((gdouble) x + 0.5) / GOODIX533C_SCALE - 0.5;
+          if (sx < 0.0)
+            sx = 0.0;
+          guint x0 = (guint) sx;
+          guint x1 = (x0 + 1 < src_w) ? (x0 + 1) : (src_w - 1);
+          gdouble fx = sx - (gdouble) x0;
+
+          gdouble p00 = src[y0 * src_w + x0];
+          gdouble p10 = src[y0 * src_w + x1];
+          gdouble p01 = src[y1 * src_w + x0];
+          gdouble p11 = src[y1 * src_w + x1];
+
+          gdouble top = p00 + fx * (p10 - p00);
+          gdouble bot = p01 + fx * (p11 - p01);
+          gdouble val = top + fy * (bot - top);
+          if (val < 0.0)
+            val = 0.0;
+          if (val > 255.0)
+            val = 255.0;
+          img->data[y * dst_w + x] = (guint8) (val + 0.5);
+        }
+    }
+
+  img->ppmm = 19.685; /* 500 DPI for NBIS mindtct */
+  img->flags = FPI_IMAGE_PARTIAL;
+  return img;
+}
+
 static gpointer
 capture_thread_func (gpointer user_data)
 {
@@ -101,11 +149,7 @@ capture_thread_func (gpointer user_data)
 
       if (rc == GOODIX_533C_OK)
         {
-          FpImage *img = fp_image_new ((gint) width, (gint) height);
-          memcpy (img->data, buf, frame_len);
-          img->ppmm = 19.685; /* 500 DPI */
-          img->flags = FPI_IMAGE_PARTIAL;
-          res->img = img;
+          res->img = upscale_bilinear_2x (buf, width, height);
           g_idle_add (deliver_capture_idle, res);
           break;
         }
@@ -227,7 +271,7 @@ fpi_device_goodix533c_class_init (FpiDeviceGoodix533cClass *klass)
   img_class->activate = dev_activate;
   img_class->deactivate = dev_deactivate;
   img_class->change_state = dev_change_state;
-  img_class->img_width = 108;
-  img_class->img_height = 88;
-  img_class->bz3_threshold = 15;
+  img_class->img_width = 108 * GOODIX533C_SCALE;
+  img_class->img_height = 88 * GOODIX533C_SCALE;
+  img_class->bz3_threshold = 12;
 }

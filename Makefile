@@ -1,7 +1,7 @@
 CONTAINER_TOOL ?= docker
 FEDORA_VERSION ?= 45
 
-.PHONY: fmt fmt-check lint test check build release rpm deb packages libfprint-fedora clean
+.PHONY: fmt fmt-check lint test check build release rpm deb packages libfprint-fedora install-libfprint-fedora uninstall-libfprint-fedora clean
 
 fmt:
 	cargo fmt
@@ -47,6 +47,28 @@ libfprint-fedora:
 		--target export \
 		--output type=local,dest=dist/libfprint \
 		-f packaging/Dockerfile.libfprint-fedora .
+
+install-libfprint-fedora: libfprint-fedora
+	@if [ ! -f /var/tmp/libfprint-2.so.2.0.0.fedora-bak ] && [ -f /usr/lib64/libfprint-2.so.2.0.0 ]; then \
+		sudo cp -a /usr/lib64/libfprint-2.so.2.0.0 /var/tmp/libfprint-2.so.2.0.0.fedora-bak; \
+	fi
+	sudo install -m 0755 dist/libfprint/libgoodix_533c.so /usr/lib64/libgoodix_533c.so
+	sudo install -m 0755 dist/libfprint/libfprint-2.so.2.0.0 /usr/lib64/libfprint-2.so.2.0.0
+	sudo install -D -m 0644 udev/60-goodix-533c.rules /usr/lib/udev/rules.d/60-goodix-533c.rules
+	sudo restorecon -v /usr/lib64/libgoodix_533c.so /usr/lib64/libfprint-2.so.2.0.0
+	sudo ldconfig
+	sudo udevadm control --reload-rules
+	sudo systemctl restart fprintd
+	fprintd-list "$$USER"
+
+uninstall-libfprint-fedora:
+	@if [ -f /var/tmp/libfprint-2.so.2.0.0.fedora-bak ]; then \
+		sudo install -m 0755 /var/tmp/libfprint-2.so.2.0.0.fedora-bak /usr/lib64/libfprint-2.so.2.0.0; \
+		sudo restorecon -v /usr/lib64/libfprint-2.so.2.0.0; \
+	fi
+	sudo rm -f /usr/lib64/libgoodix_533c.so
+	sudo ldconfig
+	sudo systemctl restart fprintd
 
 clean:
 	cargo clean
