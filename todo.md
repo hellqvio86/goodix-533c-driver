@@ -196,7 +196,7 @@ Goal: usable with `fprintd` / PAM without proprietary Dell blob.
 
 ## Phase H — Docs, Packaging, UX Polish
 
-- [ ] **H.1 README accuracy**
+- [x] **H.1 README accuracy**
   - Reflect real status of capture and libfprint integration.
   - Document PSK assumptions, OpenSSL requirement, known limitations
     (single-device open, all-zero PSK, etc.).

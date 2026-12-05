@@ -1,4 +1,4 @@
-# goodix-533c-driver
+# 👆 goodix-533c-driver
 
 [![CI](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/ci.yml/badge.svg)](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/ci.yml)
 [![Security Scan](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/security.yml/badge.svg)](https://github.com/hellqvio86/goodix-533c-driver/actions/workflows/security.yml)
@@ -7,32 +7,77 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B%20(2021%20edition)-orange.svg)](https://www.rust-lang.org/)
 
-Open-source **Rust** Linux driver for the Goodix `27c6:533c` (`GF5288_GM168SEC_APP_13016`, 53xc family) USB fingerprint sensor found in the Dell XPS 15 9500 and related Dell laptops.
+🦀 Open-source **Rust** Linux driver and `libfprint` plugin for the Goodix `27c6:533c` (`GF5288_GM168SEC_APP_13016`, 53xc family) USB fingerprint sensor found in the Dell XPS 15 9500 and related Dell laptops — no proprietary vendor blobs required!
 
-## Target Architecture
-
-- **Pure-Rust USB & protocol core (`goodix_533c`)**: USB bulk transport (`nusb`), Goodix MCU framing, in-process TLS 1.2 PSK (`openssl`), GF5288 OTP calibration, FDT finger detection, and 12-bit image capture.
-- **C-ABI shared library (`libgoodix_533c.so`)**: Exported via `src/ffi.rs` + `include/goodix_533c.h` for `libfprint` / C integration.
-
-## Hardware
-
-- **USB ID**: `27c6:533c` (`Shenzhen Goodix Technology Co.,Ltd. FingerPrint`)
-- **Related IDs in the 53xc family**: `27c6:538c`, `27c6:530c`, `27c6:5840`
-- **Sensor**: GF5288 (`108×88`, 12-bit packed grayscale)
+✅ **Working end-to-end on Fedora 45 (KDE Plasma 6)**: `fprintd-enroll`, `fprintd-verify`, KDE Settings enrollment, lock screen unlock, and `sudo` PAM authentication.
 
 ---
 
-## Fedora How-To
+## ✨ Features & Architecture
 
-### 1. Install Prerequisites
+- 🦀 **Pure-Rust USB & protocol core (`goodix_533c`)**: USB bulk transport (`nusb 0.2`), Goodix outer/inner MCU framing, in-process TLS 1.2 PSK (`openssl`), GF5288 OTP calibration, stateful FDT down/up detection, 4×4 fixed-pattern grid removal, and 12-bit image capture.
+- 🔌 **Hardened C-ABI shared library (`libgoodix_533c.so`)**: Exported via `src/ffi.rs` + `include/goodix_533c.h` with structured status codes, `goodix_533c_last_error()`, and `catch_unwind` FFI safety.
+- 🧩 **`libfprint` `FpImageDevice` driver (`libfprint/goodix533c.c`)**: Integrates cleanly with `fprintd`, KDE Plasma, GNOME, and PAM, with 2× bilinear upscaling (`216×176`) for NBIS `mindtct` minutiae matching.
+- 📦 **Automated Releases**: Every release publishes Fedora RPM, Debian/Ubuntu DEB, Fedora `libfprint` tarball, and `SHA256SUMS.txt` on [GitHub Releases](https://github.com/hellqvio86/goodix-533c-driver/releases).
+- 🛡️ **Hardware-safe by design**: Read-only against sensor flash — never sends firmware-update or PSK-overwrite commands. Assumes the factory all-zero default PSK and verifies its SHA-256 hash on open.
+
+---
+
+## 💻 Supported Hardware
+
+- **Verified USB ID**: `27c6:533c` (`Shenzhen Goodix Technology Co.,Ltd. FingerPrint`, `GF5288_GM168SEC_APP_13016`)
+- **Related IDs in the 53xc family**: `27c6:538c`, `27c6:530c`, `27c6:5840`
+- **Sensor silicon**: GF5288 (`108×88` native 12-bit packed grayscale, upscaled 2× to `216×176` for NBIS)
+
+---
+
+## 🚀 Quick Install on Fedora 45 (with `fprintd` / KDE Plasma)
+
+### Option A: Build & Install Locally via Container (`make`)
+
+Requires Docker (or `CONTAINER_TOOL=podman`):
+
+```bash
+git clone https://github.com/hellqvio86/goodix-533c-driver.git
+cd goodix-533c-driver
+make install-libfprint-fedora
+```
+
+This builds `libgoodix_533c.so` and patched `libfprint-2.so.2.0.0` inside a clean Fedora 45 container, backs up the stock Fedora library to `/var/tmp/libfprint-2.so.2.0.0.fedora-bak`, installs the udev rule, restores SELinux contexts, and restarts `fprintd`.
+
+To enroll and verify right away:
+
+```bash
+fprintd-enroll
+fprintd-verify
+```
+
+To restore the stock Fedora `libfprint` anytime:
+
+```bash
+make uninstall-libfprint-fedora
+```
+
+### Option B: Download Prebuilt Packages from GitHub Releases
+
+Grab the latest `.rpm`, `.deb`, or `goodix-533c-libfprint-*.tar.gz` (plus `SHA256SUMS.txt`) from [Releases](https://github.com/hellqvio86/goodix-533c-driver/releases/latest):
+
+```bash
+# Fedora RPM (CLI + libgoodix_533c.so + header + udev rule)
+sudo dnf install ./goodix-533c-driver-*.fc45.x86_64.rpm
+
+# Debian / Ubuntu DEB
+sudo apt install ./goodix-533c-driver_*_amd64.deb
+```
+
+---
+
+## 🛠️ Developer / CLI Usage
+
+### 1. Prerequisites
 
 ```bash
 sudo dnf install -y gcc openssl-devel pkgconf-pkg-config
-```
-
-Ensure Rust (`rustup`, `cargo`, `rustfmt`, `clippy`) is installed:
-
-```bash
 rustup component add rustfmt clippy
 ```
 
@@ -44,71 +89,42 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger -s usb -a idVendor=27c6
 ```
 
-### 3. Build & Run
+### 3. CLI Subcommands
 
 ```bash
-# Detect the USB sensor
+# 🔍 Detect connected Goodix 53xc USB sensors
 cargo run -- probe
 
-# Read firmware version, PSK hash, chip ID, and OTP (read-only)
+# 📋 Read firmware version, PSK hash, chip ID, and OTP (read-only)
 cargo run -- info
 
-# Verify in-process TLS 1.2 PSK handshake
+# 🔐 Verify in-process TLS 1.2 PSK handshake
 cargo run -- tls-test
 
-# Capture a background calibration frame (no finger)
+# 🖼️ Capture a background calibration frame (no finger)
 cargo run -- capture-cal /tmp/clear.pgm
 
-# Wait for finger touch (15s timeout) and capture a normalized 8-bit fingerprint PGM
-cargo run -- capture /tmp/finger.pgm
+# 👆 Wait for finger touch and capture a normalized 8-bit fingerprint PGM
+cargo run -- capture /tmp/finger.pgm --timeout 15
 ```
 
-### 4. Build Release Shared Library (`libgoodix_533c.so`)
+### 4. Build Packages in Containers
 
 ```bash
-make release
-# Outputs:
-#   target/release/goodix-533c-driver
-#   target/release/libgoodix_533c.so
-```
-
-### 5. Build RPM & DEB Packages (in Containers)
-
-Packages are built cleanly inside Fedora 45 (`packaging/Dockerfile.rpm`) and Debian Bookworm (`packaging/Dockerfile.deb`) containers and exported into `dist/`:
-
-```bash
-# Build Fedora 45 RPM -> dist/goodix-533c-driver-0.1.0-1.fc45.x86_64.rpm
-make rpm
-
-# Build Debian/Ubuntu DEB -> dist/goodix-533c-driver_0.1.0_amd64.deb
-make deb
-
-# Build both (override with CONTAINER_TOOL=podman or FEDORA_VERSION=45)
-make packages
-```
-
-Install the built RPM on Fedora:
-
-```bash
-sudo dnf install ./dist/goodix-533c-driver-*.fc45.x86_64.rpm
+make rpm               # 📦 Fedora 45 RPM -> dist/*.rpm
+make deb               # 📦 Debian Bookworm DEB -> dist/*.deb
+make libfprint-fedora  # 🧩 Fedora 45 libfprint + libgoodix_533c.so -> dist/libfprint/
+make packages          # 📦 Build both RPM & DEB (supports CONTAINER_TOOL=podman)
 ```
 
 ---
 
-## Linting & Testing
+## 🧪 Linting & Testing
 
-Run formatting check, strict Clippy linting, and all unit tests in one command:
+Run formatting check, strict Clippy linting, and all unit + mock-transport tests in one command:
 
 ```bash
 make check
-```
-
-Or run each step individually:
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets
 ```
 
 To auto-format code:
@@ -119,22 +135,32 @@ make fmt
 
 ---
 
-## Project Layout
+## 🩺 Troubleshooting
 
-- `src/protocol.rs` — Goodix outer message pack (`0xa0`/`0xb0`/`0xb2`) and inner MCU framing + unit tests
-- `src/usb.rs` — Pure-Rust `nusb` bulk OUT (`0x01`) / IN (`0x83`) transport with timeouts
-- `src/tls.rs` — In-process TLS 1.2 PSK server (`PSK-AES128-CBC-SHA256`) + loopback unit tests
-- `src/capture.rs` — GF5288 OTP calibration, 256-byte config patching, FDT, 12-bit decoding, PGM export + unit tests
-- `src/ffi.rs` & `include/goodix_533c.h` — C-ABI `cdylib` exports (`goodix_533c_*`) + unit tests
-- `src/main.rs` — CLI (`probe`, `info`, `tls-test`, `capture-cal`, `capture`)
-- `udev/60-goodix-533c.rules` — Fedora `uaccess` udev rule for non-root USB access
-- `notes/` — USB descriptor, binary analysis, and wire protocol documentation
-- `todo.md` — Phased roadmap for remaining `libfprint` / `fprintd` integration
-- `blob/` — *(gitignored)* Local scratch directory for vendor `.deb` / `.so` inspection
+- **Permission denied opening USB device**: Reload udev rules (`sudo udevadm control --reload-rules && sudo udevadm trigger -s usb -a idVendor=27c6`) or re-plug / reboot.
+- **`PSK mismatch` error**: This driver currently only supports sensors with the factory all-zero PSK (the standard Dell XPS 15 9500 factory state) and intentionally refuses to overwrite device flash.
+- **Fedora `dnf upgrade` overwrote `libfprint`**: Pin `excludepkgs=libfprint` in `/etc/dnf/libdnf5.conf.d/99-goodix-533c-libfprint.conf` or re-run `make install-libfprint-fedora`.
+- **Poor match rate**: Press firmly and flat on the sensor during enrollment, lifting cleanly between scans (`fprintd-delete "$USER" && fprintd-enroll`).
 
 ---
 
-## License
+## 🗂️ Project Layout
+
+- `src/protocol.rs` — Goodix outer message pack (`0xa0`/`0xb0`/`0xb2`) and inner MCU framing + unit tests
+- `src/usb.rs` — Pure-Rust `nusb 0.2` bulk OUT (`0x01`) / IN (`0x83`) transport with stateful FDT arm/poll
+- `src/tls.rs` — In-process TLS 1.2 PSK server (`PSK-AES128-CBC-SHA256`) + loopback tests
+- `src/capture.rs` — GF5288 OTP calibration, 256-byte config patching, 4×4 grid equalization, 12-bit decoding, PGM export
+- `src/ffi.rs` & `include/goodix_533c.h` — Hardened C-ABI `cdylib` exports (`goodix_533c_*`)
+- `libfprint/goodix533c.c` — Upstream-style `libfprint` `FpImageDevice` driver with 2× bilinear upscaling & `AWAIT_FINGER_OFF`
+- `src/main.rs` — CLI (`probe`, `info`, `tls-test`, `capture-cal`, `capture`)
+- `packaging/` — Containerized Fedora RPM, Debian DEB, and Fedora `libfprint` build specs
+- `udev/60-goodix-533c.rules` — Fedora `uaccess` udev rule for non-root USB access
+- `notes/` — Clean-room USB descriptor, binary analysis, and wire protocol documentation
+- `todo.md` — Phased roadmap & remaining polish items
+
+---
+
+## 📄 License
 
 Licensed under the [MIT License](LICENSE).
 
