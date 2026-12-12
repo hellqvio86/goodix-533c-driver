@@ -3,6 +3,11 @@
 All notable changes to `goodix-533c-driver` are documented in this file.
 This file drives both the RPM `%changelog` (via `packaging/sync-changelog.py`) and GitHub Release notes.
 
+## [0.3.6] - 2026-12-12
+- Upgrade RustCrypto dependencies (`aes` 0.9, `cbc` 0.2, `hmac` 0.13, `sha2` 0.11) and `getrandom` 0.4, migrating TLS 1.2 PSK record/RNG calls to `cipher` 0.5, `hmac::KeyInit`, and `getrandom::fill`.
+- Bump minimum supported Rust version (MSRV) to `1.89` to match `aes` 0.9.4.
+- Update GitHub Actions (`Swatinem/rust-cache`, `actions/upload-artifact`, `actions/download-artifact`, `actions/attest-build-provenance`, `docker/setup-buildx-action`).
+
 ## [0.3.5] - 2026-12-05
 - Fix `PackStream` late-padding desync, reject unknown pack flags, and make header errors sticky until `clear()` (P0.1).
 - Add self-contained `GoodixTlsSession::decrypt_frame` with `poisoned` state and transparent FFI session recovery (`GOODIX_533C_ERR_SESSION`) (P0.2).
