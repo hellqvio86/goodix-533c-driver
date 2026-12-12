@@ -272,7 +272,7 @@ This review is based on static inspection of the supplied source archive. `cargo
 - [ ] Validate SELinux enforcing mode and inspect AVC denials; do not disable SELinux as a workaround.
 - [ ] Confirm package removal restores the distro's normal `libfprint` behavior and leaves no loader config, SELinux module, or udev residue.
 
-**Acceptance:** Attach logs/results with device model, USB IDs, kernel, distro, libfprint version, package version, and test date. Do not store fingerprint images in CI artifacts.
+**Acceptance:** Attach logs/results to `notes/verification.md` with device model, USB IDs, kernel, distro, libfprint version, package version, and test date. Do not store fingerprint images in CI artifacts.
 
 ## Suggested execution order
 

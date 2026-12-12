@@ -198,7 +198,7 @@ make fmt
 - `src/main.rs` — CLI (`probe`, `info`, `tls-test`, `capture-cal`, `capture`)
 - `packaging/` — Containerized Fedora RPM, Debian DEB, and Fedora `libfprint` build specs
 - `udev/60-goodix-533c.rules` — Root-only default udev rule (see `udev/60-goodix-533c-cli.rules` for opt-in `uaccess`)
-- `notes/` — Clean-room USB descriptor, binary analysis, and wire protocol documentation
+- `notes/` — Clean-room USB descriptor, binary analysis, wire protocol, and hardware verification docs (`notes/verification.md`)
 - `todo.md` — Phased roadmap & remaining polish items
 
 ---
