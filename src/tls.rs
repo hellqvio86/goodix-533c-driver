@@ -206,7 +206,7 @@ impl GoodixTlsSession {
         send_tls_usb_pack(usb, &server_flight_2)?;
         std::thread::sleep(POST_FINISHED_SETTLE_DELAY);
 
-        Ok(hs.into_session(rx_buf))
+        hs.into_session(rx_buf)
     }
 
     /// Returns `true` if a data-phase error has poisoned this session.
@@ -698,18 +698,18 @@ impl ServerHandshake {
         Ok(flight)
     }
 
-    fn into_session(self, rx_buf: Vec<u8>) -> GoodixTlsSession {
-        let (client_mac_key, client_enc_key) = match self.keys.as_ref() {
-            Some(keys) => (keys.client_mac_key, keys.client_enc_key),
-            None => ([0u8; 32], [0u8; 16]),
-        };
-        GoodixTlsSession {
-            client_mac_key,
-            client_enc_key,
+    fn into_session(self, rx_buf: Vec<u8>) -> Result<GoodixTlsSession, TlsError> {
+        let keys = self
+            .keys
+            .as_ref()
+            .ok_or_else(|| TlsError::Handshake("missing derived TLS keys".into()))?;
+        Ok(GoodixTlsSession {
+            client_mac_key: keys.client_mac_key,
+            client_enc_key: keys.client_enc_key,
             client_seq: self.client_seq,
             rx_buf,
             poisoned: false,
-        }
+        })
     }
 }
 
@@ -1113,7 +1113,7 @@ mod tests {
         assert_eq!(sfin_verify, expected_sfin.as_slice());
 
         Ok((
-            hs.into_session(Vec::new()),
+            hs.into_session(Vec::new())?,
             TestClient {
                 client_mac_key,
                 client_enc_key,
