@@ -24,8 +24,8 @@ ln -s libgoodix_533c.so.0 %{buildroot}%{_libdir}/libgoodix_533c.so
 install -D -m 0644 %{_src_dir}/include/goodix_533c.h %{buildroot}%{_includedir}/goodix_533c.h
 install -D -m 0755 %{_src_dir}/target/release/libfprint-2.so.2.0.0 %{buildroot}%{_libdir}/goodix-533c/libfprint-2.so.2.0.0
 ln -s libfprint-2.so.2.0.0 %{buildroot}%{_libdir}/goodix-533c/libfprint-2.so.2
-mkdir -p %{buildroot}%{_sysconfdir}/ld.so.conf.d
-printf '%s\n' "%{_libdir}/goodix-533c/" > %{buildroot}%{_sysconfdir}/ld.so.conf.d/goodix-533c-%{_arch}.conf
+mkdir -p %{buildroot}/usr/lib/systemd/system/fprintd.service.d
+printf '[Service]\nEnvironment="LD_LIBRARY_PATH=%{_libdir}/goodix-533c"\n' > %{buildroot}/usr/lib/systemd/system/fprintd.service.d/goodix-533c.conf
 install -D -m 0644 %{_src_dir}/udev/60-goodix-533c.rules %{buildroot}/usr/lib/udev/rules.d/60-goodix-533c.rules
 install -D -m 0644 %{_src_dir}/packaging/selinux/goodix533c_fprintd.pp %{buildroot}%{_datadir}/selinux/packages/goodix533c_fprintd.pp
 install -D -m 0644 %{_src_dir}/README.md %{buildroot}%{_docdir}/%{name}/README.md
@@ -43,11 +43,12 @@ if command -v semodule >/dev/null 2>&1; then
     fi
 fi
 if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || echo "Warning: systemctl daemon-reload failed" >&2
     systemctl try-restart fprintd.service || echo "Warning: failed to restart fprintd.service" >&2
 fi
 
 %posttrans
-echo "goodix-533c-driver: fprintd uses patched libfprint in %{_libdir}/goodix-533c/ via ld.so.conf.d." >&2
+echo "goodix-533c-driver: fprintd.service uses patched libfprint in %{_libdir}/goodix-533c/ via systemd drop-in; system-wide libfprint resolution is unchanged." >&2
 
 %postun
 /sbin/ldconfig || echo "Warning: ldconfig failed" >&2
@@ -58,6 +59,7 @@ if [ "$1" -eq 0 ] && command -v semodule >/dev/null 2>&1; then
     semodule -r goodix533c_fprintd || echo "Warning: failed to remove SELinux module goodix533c_fprintd" >&2
 fi
 if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || echo "Warning: systemctl daemon-reload failed" >&2
     systemctl try-restart fprintd.service || echo "Warning: failed to restart fprintd.service" >&2
 fi
 
@@ -69,7 +71,8 @@ fi
 %dir %{_libdir}/goodix-533c
 %{_libdir}/goodix-533c/libfprint-2.so.2.0.0
 %{_libdir}/goodix-533c/libfprint-2.so.2
-%config(noreplace) %{_sysconfdir}/ld.so.conf.d/goodix-533c-%{_arch}.conf
+%dir /usr/lib/systemd/system/fprintd.service.d
+/usr/lib/systemd/system/fprintd.service.d/goodix-533c.conf
 /usr/lib/udev/rules.d/60-goodix-533c.rules
 %{_datadir}/selinux/packages/goodix533c_fprintd.pp
 %{_docdir}/%{name}/README.md

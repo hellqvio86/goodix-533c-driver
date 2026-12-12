@@ -1,5 +1,6 @@
 use std::env;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use zeroize::Zeroizing;
@@ -12,20 +13,87 @@ use goodix_533c::find_devices;
 use goodix_533c::tls::{verify_default_psk, GoodixTlsSession, DEFAULT_PSK};
 use goodix_533c::usb::GoodixUsb;
 
+const MAX_TIMEOUT_SECS: u64 = 3600;
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliError {
+    code: u8,
+    message: String,
+    show_usage: bool,
+}
+
+impl CliError {
+    fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: 2,
+            message: message.into(),
+            show_usage: true,
+        }
+    }
+
+    fn runtime(message: impl Into<String>) -> Self {
+        Self {
+            code: 1,
+            message: message.into(),
+            show_usage: false,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Probe,
+    Info {
+        device: Option<(u8, u8)>,
+        verbose: bool,
+    },
+    TlsTest {
+        device: Option<(u8, u8)>,
+        verbose: bool,
+    },
+    Capture {
+        device: Option<(u8, u8)>,
+        wait_finger: bool,
+        raw_12bit: bool,
+        timeout_secs: u64,
+        out_path: PathBuf,
+        verbose: bool,
+        force: bool,
+    },
+}
+
+struct SleepOnDrop<'a> {
+    dev: &'a GoodixUsb,
+    verbose: bool,
+}
+
+impl Drop for SleepOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = self.dev.sleep_mode() {
+            if self.verbose {
+                eprintln!("[verbose] Warning: failed to put sensor into sleep mode: {err}");
+            }
+        }
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn parse_bus_addr(spec: &str) -> Result<(u8, u8), String> {
-    let (bus_s, addr_s) = spec
-        .split_once(':')
-        .ok_or_else(|| format!("invalid --device '{spec}', expected BUS:ADDR (e.g. 1:3)"))?;
+fn parse_bus_addr(spec: &str) -> Result<(u8, u8), CliError> {
+    let (bus_s, addr_s) = spec.split_once(':').ok_or_else(|| {
+        CliError::usage(format!(
+            "invalid --device '{spec}', expected BUS:ADDR (e.g. 1:3)"
+        ))
+    })?;
     let bus = bus_s
         .parse::<u8>()
-        .map_err(|_| format!("invalid bus number '{bus_s}'"))?;
+        .map_err(|_| CliError::usage(format!("invalid bus number '{bus_s}'")))?;
     let addr = addr_s
         .parse::<u8>()
-        .map_err(|_| format!("invalid device address '{addr_s}'"))?;
+        .map_err(|_| CliError::usage(format!("invalid device address '{addr_s}'")))?;
     Ok((bus, addr))
 }
 
@@ -35,68 +103,53 @@ fn vlog(verbose: bool, msg: impl std::fmt::Display) {
     }
 }
 
-fn open_device(device_spec: Option<&str>, verbose: bool) -> GoodixUsb {
+fn open_device(device: Option<(u8, u8)>, verbose: bool) -> Result<GoodixUsb, CliError> {
     vlog(
         verbose,
-        match device_spec {
-            Some(spec) => format!("Opening Goodix 53xc USB device at {spec}"),
+        match device {
+            Some((bus, addr)) => format!("Opening Goodix 53xc USB device at {bus}:{addr}"),
             None => "Opening first connected Goodix 53xc USB device".to_string(),
         },
     );
-    let res = match device_spec {
-        Some(spec) => match parse_bus_addr(spec) {
-            Ok((bus, addr)) => GoodixUsb::open_bus_addr(bus, addr),
-            Err(msg) => {
-                eprintln!("{msg}");
-                std::process::exit(2);
-            }
-        },
+    let res = match device {
+        Some((bus, addr)) => GoodixUsb::open_bus_addr(bus, addr),
         None => GoodixUsb::open_first(),
     };
-    match res {
-        Ok(dev) => dev,
-        Err(err) => {
-            eprintln!("Failed to open Goodix sensor: {err}");
-            eprintln!("Hint: install udev/60-goodix-533c.rules or run with sudo.");
-            std::process::exit(1);
-        }
-    }
+    res.map_err(|err| {
+        CliError::runtime(format!(
+            "Failed to open Goodix sensor: {err}\nHint: install udev/60-goodix-533c.rules or run with sudo."
+        ))
+    })
 }
 
-fn cmd_probe() {
-    match find_devices() {
-        Ok(devices) if devices.is_empty() => {
-            eprintln!("No supported Goodix 53xc fingerprint sensor found.");
-            std::process::exit(1);
-        }
-        Ok(devices) => {
-            for dev in devices {
-                println!(
-                    "Found {:04x}:{:04x} on bus {:03} addr {:03} ({} / {})",
-                    dev.vendor_id,
-                    dev.product_id,
-                    dev.bus_number,
-                    dev.device_address,
-                    dev.manufacturer_string.as_deref().unwrap_or("unknown"),
-                    dev.product_string.as_deref().unwrap_or("unknown"),
-                );
-            }
-        }
-        Err(err) => {
-            eprintln!("Failed to enumerate USB devices: {err}");
-            std::process::exit(1);
-        }
+fn cmd_probe() -> Result<(), CliError> {
+    let devices = find_devices()
+        .map_err(|err| CliError::runtime(format!("Failed to enumerate USB devices: {err}")))?;
+    if devices.is_empty() {
+        return Err(CliError::runtime(
+            "No supported Goodix 53xc fingerprint sensor found.",
+        ));
     }
+    for dev in devices {
+        println!(
+            "Found {:04x}:{:04x} on bus {:03} addr {:03} ({} / {})",
+            dev.vendor_id,
+            dev.product_id,
+            dev.bus_number,
+            dev.device_address,
+            dev.manufacturer_string.as_deref().unwrap_or("unknown"),
+            dev.product_string.as_deref().unwrap_or("unknown"),
+        );
+    }
+    Ok(())
 }
 
-fn cmd_info(device_spec: Option<&str>, verbose: bool) {
-    let dev = open_device(device_spec, verbose);
+fn cmd_info(device: Option<(u8, u8)>, verbose: bool) -> Result<(), CliError> {
+    let dev = open_device(device, verbose)?;
 
     vlog(verbose, "Sending NOP (0x00)");
-    if let Err(err) = dev.nop() {
-        eprintln!("NOP failed: {err}");
-        std::process::exit(1);
-    }
+    dev.nop()
+        .map_err(|err| CliError::runtime(format!("NOP failed: {err}")))?;
 
     match dev.firmware_version() {
         Ok(fw) => println!("Firmware version : {fw}"),
@@ -127,72 +180,53 @@ fn cmd_info(device_spec: Option<&str>, verbose: bool) {
         Ok(otp) => println!("OTP ({} bytes)   : {}", otp.len(), hex(&otp)),
         Err(err) => eprintln!("OTP              : error ({err})"),
     }
+    Ok(())
 }
 
-fn cmd_tls_test(device_spec: Option<&str>, verbose: bool) {
-    let dev = open_device(device_spec, verbose);
+fn cmd_tls_test(device: Option<(u8, u8)>, verbose: bool) -> Result<(), CliError> {
+    let dev = open_device(device, verbose)?;
 
     vlog(verbose, "Sending NOP + verifying default all-zero PSK hash");
     let _ = dev.nop();
-    if let Err(err) = verify_default_psk(&dev) {
-        eprintln!("PSK check failed: {err}");
-        std::process::exit(1);
-    }
+    verify_default_psk(&dev)
+        .map_err(|err| CliError::runtime(format!("PSK check failed: {err}")))?;
+
     vlog(verbose, "Resetting sensor (20ms)");
-    if let Err(err) = dev.reset_sensor(20) {
-        eprintln!("Sensor reset failed: {err}");
-        std::process::exit(1);
-    }
+    dev.reset_sensor(20)
+        .map_err(|err| CliError::runtime(format!("Sensor reset failed: {err}")))?;
 
     vlog(verbose, "Starting in-process TLS 1.2 PSK server handshake");
-    match GoodixTlsSession::connect(&dev, DEFAULT_PSK) {
-        Ok(session) => {
-            println!("TLS-PSK handshake SUCCEEDED: {}", session.cipher_info());
-        }
-        Err(err) => {
-            eprintln!("TLS-PSK handshake failed: {err}");
-            std::process::exit(1);
-        }
-    }
+    let session = GoodixTlsSession::connect(&dev, DEFAULT_PSK)
+        .map_err(|err| CliError::runtime(format!("TLS-PSK handshake failed: {err}")))?;
+    println!("TLS-PSK handshake SUCCEEDED: {}", session.cipher_info());
+    Ok(())
 }
 
 fn cmd_capture(
-    device_spec: Option<&str>,
+    device: Option<(u8, u8)>,
     wait_finger: bool,
     raw_12bit: bool,
     timeout_secs: u64,
     out_path: PathBuf,
     verbose: bool,
     force: bool,
-) {
-    let dev = open_device(device_spec, verbose);
+) -> Result<(), CliError> {
+    let dev = open_device(device, verbose)?;
 
     vlog(verbose, "Sending NOP + verifying default all-zero PSK hash");
     let _ = dev.nop();
-    if let Err(err) = verify_default_psk(&dev) {
-        eprintln!("PSK check failed: {err}");
-        std::process::exit(1);
-    }
-    vlog(verbose, "Resetting sensor (20ms)");
-    if let Err(err) = dev.reset_sensor(20) {
-        eprintln!("Sensor reset failed: {err}");
-        std::process::exit(1);
-    }
+    verify_default_psk(&dev)
+        .map_err(|err| CliError::runtime(format!("PSK check failed: {err}")))?;
 
-    let otp = match dev.read_otp() {
-        Ok(otp) => otp,
-        Err(err) => {
-            eprintln!("OTP read failed: {err}");
-            std::process::exit(1);
-        }
-    };
-    let mut calib = match CalibrationParams::from_otp(&otp) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("OTP calibration failed: {err}");
-            std::process::exit(1);
-        }
-    };
+    vlog(verbose, "Resetting sensor (20ms)");
+    dev.reset_sensor(20)
+        .map_err(|err| CliError::runtime(format!("Sensor reset failed: {err}")))?;
+
+    let otp = dev
+        .read_otp()
+        .map_err(|err| CliError::runtime(format!("OTP read failed: {err}")))?;
+    let mut calib = CalibrationParams::from_otp(&otp)
+        .map_err(|err| CliError::runtime(format!("OTP calibration failed: {err}")))?;
     vlog(
         verbose,
         format!(
@@ -201,23 +235,17 @@ fn cmd_capture(
         ),
     );
 
-    let mut tls = match GoodixTlsSession::connect(&dev, DEFAULT_PSK) {
-        Ok(session) => session,
-        Err(err) => {
-            eprintln!("TLS-PSK handshake failed: {err}");
-            std::process::exit(1);
-        }
-    };
+    let mut tls = GoodixTlsSession::connect(&dev, DEFAULT_PSK)
+        .map_err(|err| CliError::runtime(format!("TLS-PSK handshake failed: {err}")))?;
     vlog(verbose, format!("TLS established: {}", tls.cipher_info()));
 
-    let bg = Zeroizing::new(match calibrate(&dev, &mut tls, &mut calib) {
-        Ok(bg) => bg,
-        Err(err) => {
-            eprintln!("Calibration failed: {err}");
-            let _ = dev.sleep_mode();
-            std::process::exit(1);
-        }
-    });
+    // Sensor is now active in capture/TLS state; ensure sleep_mode() runs on every exit path.
+    let _sleep_guard = SleepOnDrop { dev: &dev, verbose };
+
+    let bg = Zeroizing::new(
+        calibrate(&dev, &mut tls, &mut calib)
+            .map_err(|err| CliError::runtime(format!("Calibration failed: {err}")))?,
+    );
     vlog(
         verbose,
         format!(
@@ -229,13 +257,9 @@ fn cmd_capture(
     );
 
     if !wait_finger {
-        if let Err(err) =
-            write_pgm_u12_with_force(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &bg, force)
-        {
-            eprintln!("Failed to write {}: {err}", out_path.display());
-            let _ = dev.sleep_mode();
-            std::process::exit(1);
-        }
+        write_pgm_u12_with_force(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &bg, force).map_err(
+            |err| CliError::runtime(format!("Failed to write {}: {err}", out_path.display())),
+        )?;
         let min = bg.iter().copied().min().unwrap_or(0);
         let max = bg.iter().copied().max().unwrap_or(0);
         println!(
@@ -245,38 +269,24 @@ fn cmd_capture(
             bg.len(),
             out_path.display()
         );
-        let _ = dev.sleep_mode();
-        return;
+        return Ok(());
     }
 
     println!("Place finger on sensor (timeout {timeout_secs}s)...");
     let finger = Zeroizing::new(
-        match wait_and_capture_finger(&dev, &mut tls, &calib, Duration::from_secs(timeout_secs)) {
-            Ok(f) => f,
-            Err(err) => {
-                eprintln!("Finger capture failed: {err}");
-                let _ = dev.sleep_mode();
-                std::process::exit(1);
-            }
-        },
+        wait_and_capture_finger(&dev, &mut tls, &calib, Duration::from_secs(timeout_secs))
+            .map_err(|err| CliError::runtime(format!("Finger capture failed: {err}")))?,
     );
     if raw_12bit {
-        if let Err(err) =
-            write_pgm_u12_with_force(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &finger, force)
-        {
-            eprintln!("Failed to write {}: {err}", out_path.display());
-            let _ = dev.sleep_mode();
-            std::process::exit(1);
-        }
+        write_pgm_u12_with_force(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &finger, force).map_err(
+            |err| CliError::runtime(format!("Failed to write {}: {err}", out_path.display())),
+        )?;
     } else {
         let normalized = Zeroizing::new(normalize_with_background(&finger, &bg));
-        if let Err(err) =
-            write_pgm_u8_with_force(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &normalized, force)
-        {
-            eprintln!("Failed to write {}: {err}", out_path.display());
-            let _ = dev.sleep_mode();
-            std::process::exit(1);
-        }
+        write_pgm_u8_with_force(&out_path, SENSOR_WIDTH, SENSOR_HEIGHT, &normalized, force)
+            .map_err(|err| {
+                CliError::runtime(format!("Failed to write {}: {err}", out_path.display()))
+            })?;
     }
     eprintln!(
         "Notice: {} contains biometric fingerprint data (written with mode 0600).",
@@ -293,7 +303,7 @@ fn cmd_capture(
         },
         out_path.display()
     );
-    let _ = dev.sleep_mode();
+    Ok(())
 }
 
 fn print_usage() {
@@ -306,92 +316,210 @@ fn print_usage() {
     println!("  capture [OUT.pgm]      Wait for finger and capture fingerprint PGM");
     println!("Options:");
     println!("  --device BUS:ADDR      Select a specific USB device (e.g. 1:3)");
-    println!("  --timeout SECS         Finger wait timeout in seconds (default: 15)");
+    println!("  --timeout SECS         Finger wait timeout in seconds (1..=3600, default: 15)");
     println!("  --raw                  Write raw 12-bit PGM instead of normalized 8-bit");
     println!("  --force                Overwrite an existing output file (refuses symlinks)");
     println!("  -v, --verbose          Print step-by-step protocol and calibration diagnostics");
 }
 
-fn main() {
-    let mut args = env::args().skip(1).peekable();
-    let mut device_spec: Option<String> = None;
+fn parse_args<I>(args: I) -> Result<CliAction, CliError>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter().peekable();
+    let mut device: Option<(u8, u8)> = None;
     let mut timeout_secs: u64 = 15;
     let mut raw_12bit = false;
     let mut verbose = false;
     let mut force = false;
     let mut positional: Vec<String> = Vec::new();
 
-    while let Some(arg) = args.next() {
+    while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "-h" | "--help" | "help" => {
-                print_usage();
-                return;
-            }
+            "-h" | "--help" | "help" => return Ok(CliAction::Help),
             "-v" | "--verbose" => verbose = true,
-            "--device" => match args.next() {
-                Some(val) => device_spec = Some(val),
-                None => {
-                    eprintln!("--device requires a BUS:ADDR argument");
-                    std::process::exit(2);
+            "--device" => {
+                if device.is_some() {
+                    return Err(CliError::usage("--device specified more than once"));
                 }
-            },
-            "--timeout" => match args.next().and_then(|v| v.parse::<u64>().ok()) {
-                Some(secs) => timeout_secs = secs,
-                None => {
-                    eprintln!("--timeout requires a positive integer number of seconds");
-                    std::process::exit(2);
+                let val = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--device requires a BUS:ADDR argument"))?;
+                device = Some(parse_bus_addr(&val)?);
+            }
+            "--timeout" => {
+                let val = iter.next().ok_or_else(|| {
+                    CliError::usage("--timeout requires an integer number of seconds (1..=3600)")
+                })?;
+                let secs = val.parse::<u64>().map_err(|_| {
+                    CliError::usage(format!(
+                        "invalid --timeout '{val}', expected 1..={MAX_TIMEOUT_SECS}"
+                    ))
+                })?;
+                if secs == 0 || secs > MAX_TIMEOUT_SECS {
+                    return Err(CliError::usage(format!(
+                        "--timeout must be between 1 and {MAX_TIMEOUT_SECS} seconds"
+                    )));
                 }
-            },
+                timeout_secs = secs;
+            }
             "--raw" => raw_12bit = true,
             "--force" => force = true,
             other if other.starts_with('-') => {
-                eprintln!("Unknown option: {other}");
-                print_usage();
-                std::process::exit(2);
+                return Err(CliError::usage(format!("Unknown option: {other}")));
             }
             _ => positional.push(arg),
         }
     }
 
-    let cmd = positional.first().map(String::as_str);
-    match cmd {
-        None | Some("probe") => cmd_probe(),
-        Some("info") => cmd_info(device_spec.as_deref(), verbose),
-        Some("tls-test") => cmd_tls_test(device_spec.as_deref(), verbose),
+    match positional.first().map(String::as_str) {
+        None | Some("probe") => {
+            if positional.len() > 1 {
+                return Err(CliError::usage(
+                    "probe does not accept positional arguments",
+                ));
+            }
+            Ok(CliAction::Probe)
+        }
+        Some("info") => {
+            if positional.len() > 1 {
+                return Err(CliError::usage("info does not accept positional arguments"));
+            }
+            Ok(CliAction::Info { device, verbose })
+        }
+        Some("tls-test") => {
+            if positional.len() > 1 {
+                return Err(CliError::usage(
+                    "tls-test does not accept positional arguments",
+                ));
+            }
+            Ok(CliAction::TlsTest { device, verbose })
+        }
         Some("capture-cal") => {
-            let out = positional
+            if positional.len() > 2 {
+                return Err(CliError::usage(
+                    "capture-cal accepts at most one output path",
+                ));
+            }
+            let out_path = positional
                 .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("clear.pgm"));
-            cmd_capture(
-                device_spec.as_deref(),
-                false,
-                true,
+            Ok(CliAction::Capture {
+                device,
+                wait_finger: false,
+                raw_12bit: true,
                 timeout_secs,
-                out,
+                out_path,
                 verbose,
                 force,
-            );
+            })
         }
         Some("capture") => {
-            let out = positional
+            if positional.len() > 2 {
+                return Err(CliError::usage("capture accepts at most one output path"));
+            }
+            let out_path = positional
                 .get(1)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("fingerprint.pgm"));
-            cmd_capture(
-                device_spec.as_deref(),
-                true,
+            Ok(CliAction::Capture {
+                device,
+                wait_finger: true,
                 raw_12bit,
                 timeout_secs,
-                out,
+                out_path,
                 verbose,
                 force,
-            );
+            })
         }
-        Some(other) => {
-            eprintln!("Unknown subcommand: {other}");
+        Some(other) => Err(CliError::usage(format!("Unknown subcommand: {other}"))),
+    }
+}
+
+fn run() -> Result<(), CliError> {
+    match parse_args(env::args().skip(1))? {
+        CliAction::Help => {
             print_usage();
-            std::process::exit(2);
+            Ok(())
         }
+        CliAction::Probe => cmd_probe(),
+        CliAction::Info { device, verbose } => cmd_info(device, verbose),
+        CliAction::TlsTest { device, verbose } => cmd_tls_test(device, verbose),
+        CliAction::Capture {
+            device,
+            wait_finger,
+            raw_12bit,
+            timeout_secs,
+            out_path,
+            verbose,
+            force,
+        } => cmd_capture(
+            device,
+            wait_finger,
+            raw_12bit,
+            timeout_secs,
+            out_path,
+            verbose,
+            force,
+        ),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{}", err.message);
+            if err.show_usage {
+                print_usage();
+            }
+            ExitCode::from(err.code)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<CliAction, CliError> {
+        parse_args(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn parses_valid_commands_and_flags() {
+        assert_eq!(parse(&[]).unwrap(), CliAction::Probe);
+        assert_eq!(
+            parse(&["--device", "1:3", "info", "-v"]).unwrap(),
+            CliAction::Info {
+                device: Some((1, 3)),
+                verbose: true,
+            }
+        );
+        assert_eq!(
+            parse(&["capture", "out.pgm", "--timeout", "30", "--raw", "--force"]).unwrap(),
+            CliAction::Capture {
+                device: None,
+                wait_finger: true,
+                raw_12bit: true,
+                timeout_secs: 30,
+                out_path: PathBuf::from("out.pgm"),
+                verbose: false,
+                force: true,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_flags_values_and_duplicates() {
+        assert!(parse(&["--device"]).is_err());
+        assert!(parse(&["--device", "bad"]).is_err());
+        assert!(parse(&["--device", "1:3", "--device", "1:4", "info"]).is_err());
+        assert!(parse(&["--timeout"]).is_err());
+        assert!(parse(&["--timeout", "0"]).is_err());
+        assert!(parse(&["--timeout", "99999999999999999999"]).is_err());
+        assert!(parse(&["--unknown"]).is_err());
+        assert!(parse(&["bogus"]).is_err());
     }
 }

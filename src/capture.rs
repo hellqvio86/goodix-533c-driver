@@ -1,8 +1,8 @@
 //! GF5288 (`27c6:533c`) OTP calibration, sensor config, FDT, and 12-bit image capture.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -452,19 +452,37 @@ pub fn normalize_with_background(frame: &[u16], background: &[u16]) -> Vec<u8> {
         .collect()
 }
 
-/// Write a biometric image file with restrictive `0600` permissions, refusing symlinks
-/// and (unless `force` is true) refusing to overwrite existing files.
-fn write_biometric_file(path: &Path, bytes: &[u8], force: bool) -> Result<(), CaptureError> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "refusing to write biometric data through a symlink",
-            )
-            .into());
-        }
+fn validate_pgm_dimensions(
+    width: usize,
+    height: usize,
+    pixel_len: usize,
+) -> Result<(), CaptureError> {
+    if width == 0 || height == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PGM dimensions must be non-zero",
+        )
+        .into());
     }
+    let expected = width.checked_mul(height).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PGM dimensions overflowed usize",
+        )
+    })?;
+    if pixel_len != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("PGM pixel count {pixel_len} does not match {width}x{height}"),
+        )
+        .into());
+    }
+    Ok(())
+}
 
+/// Open a biometric output file with restrictive `0600` permissions, atomic `O_NOFOLLOW`,
+/// and (unless `force` is true) exclusive creation (`create_new`).
+fn open_biometric_writer(path: &Path, force: bool) -> Result<BufWriter<File>, CaptureError> {
     let mut opts = OpenOptions::new();
     opts.write(true);
     if force {
@@ -477,12 +495,10 @@ fn write_biometric_file(path: &Path, bytes: &[u8], force: bool) -> Result<(), Ca
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
         #[cfg(target_os = "linux")]
-        opts.custom_flags(0o400_000); // O_NOFOLLOW
+        opts.custom_flags(0o400_000 | 0o2_000_000); // O_NOFOLLOW | O_CLOEXEC
     }
 
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    Ok(())
+    Ok(BufWriter::new(opts.open(path)?))
 }
 
 /// Write an 8-bit binary PGM (P5) image (`0600` permissions, no symlink following, no overwrite).
@@ -503,9 +519,12 @@ pub fn write_pgm_u8_with_force(
     pixels: &[u8],
     force: bool,
 ) -> Result<(), CaptureError> {
-    let mut out = Zeroizing::new(format!("P5\n{width} {height}\n255\n").into_bytes());
-    out.extend_from_slice(pixels);
-    write_biometric_file(path, &out, force)
+    validate_pgm_dimensions(width, height, pixels.len())?;
+    let mut writer = open_biometric_writer(path, force)?;
+    write!(writer, "P5\n{width} {height}\n255\n")?;
+    writer.write_all(pixels)?;
+    writer.flush()?;
+    Ok(())
 }
 
 /// Write a 12-bit ASCII PGM (P2, maxval 4095) image (`0600` permissions, no symlink following, no overwrite).
@@ -526,19 +545,36 @@ pub fn write_pgm_u12_with_force(
     pixels: &[u16],
     force: bool,
 ) -> Result<(), CaptureError> {
-    let mut out = Zeroizing::new(format!("P2\n{width} {height}\n4095\n"));
-    for row in pixels.chunks(width) {
-        for &px in row {
-            out.push_str(&format!("{px:4} "));
-        }
-        out.push('\n');
+    use std::fmt::Write as _;
+
+    validate_pgm_dimensions(width, height, pixels.len())?;
+    if let Some(&bad) = pixels.iter().find(|&&px| px > 4095) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("12-bit PGM sample {bad} exceeds maxval 4095"),
+        )
+        .into());
     }
-    write_biometric_file(path, out.as_bytes(), force)
+
+    let mut writer = open_biometric_writer(path, force)?;
+    write!(writer, "P2\n{width} {height}\n4095\n")?;
+    let mut row_buf = Zeroizing::new(String::with_capacity(width.saturating_mul(5).min(4096)));
+    for row in pixels.chunks(width) {
+        row_buf.clear();
+        for &px in row {
+            let _ = write!(&mut *row_buf, "{px:4} ");
+        }
+        row_buf.push('\n');
+        writer.write_all(row_buf.as_bytes())?;
+    }
+    writer.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn parses_real_gf5288_otp() {
@@ -723,5 +759,15 @@ mod tests {
             let _ = fs::remove_file(&link);
             let _ = fs::remove_file(&target);
         }
+
+        // Invalid dimensions, overflow, mismatched length, and out-of-range 12-bit samples must fail cleanly.
+        let invalid_path = dir.join("goodix_533c_invalid_dim.pgm");
+        let _ = fs::remove_file(&invalid_path);
+        assert!(write_pgm_u8(&invalid_path, 0, 1, &[]).is_err());
+        assert!(write_pgm_u12(&invalid_path, 0, 1, &[]).is_err());
+        assert!(write_pgm_u8(&invalid_path, usize::MAX, 2, &[]).is_err());
+        assert!(write_pgm_u8(&invalid_path, 2, 2, &[1, 2, 3]).is_err());
+        assert!(write_pgm_u12(&invalid_path, 1, 1, &[4096]).is_err());
+        assert!(!invalid_path.exists());
     }
 }

@@ -276,19 +276,33 @@ dev_change_state (FpImageDevice *dev, FpiImageDeviceState state)
 
   if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON)
     {
+      GError *err = NULL;
       join_worker_thread (self);
       g_atomic_int_set (&self->stop_requested, 0);
-      self->worker_thread = g_thread_new ("goodix533c-cap",
-                                          capture_thread_func,
-                                          g_object_ref (dev));
+      self->worker_thread = g_thread_try_new ("goodix533c-cap",
+                                              capture_thread_func,
+                                              g_object_ref (dev),
+                                              &err);
+      if (!self->worker_thread)
+        {
+          g_object_unref (dev);
+          fpi_image_device_session_error (dev, err);
+        }
     }
   else if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF)
     {
+      GError *err = NULL;
       join_worker_thread (self);
       g_atomic_int_set (&self->stop_requested, 0);
-      self->worker_thread = g_thread_new ("goodix533c-up",
-                                          finger_off_thread_func,
-                                          g_object_ref (dev));
+      self->worker_thread = g_thread_try_new ("goodix533c-up",
+                                              finger_off_thread_func,
+                                              g_object_ref (dev),
+                                              &err);
+      if (!self->worker_thread)
+        {
+          g_object_unref (dev);
+          fpi_image_device_session_error (dev, err);
+        }
     }
   else if (state == FPI_IMAGE_DEVICE_STATE_INACTIVE)
     {

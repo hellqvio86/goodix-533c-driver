@@ -83,6 +83,7 @@ pub struct Goodix533cHandle {
 impl Goodix533cHandle {
     /// Open and initialize a `Goodix533cHandle` over any `GoodixTransport` implementation.
     pub fn open_with_transport(usb: Box<dyn GoodixTransport>) -> Result<Self, (i32, String)> {
+        // Best-effort wake/flush before querying firmware; device may already be awake.
         let _ = usb.nop();
         let firmware = usb
             .firmware_version()
@@ -98,10 +99,21 @@ impl Goodix533cHandle {
             .map_err(|e| (GOODIX_533C_ERR_USB, e.to_string()))?;
         let mut calib = CalibrationParams::from_otp(&otp)
             .map_err(|e| (GOODIX_533C_ERR_CAPTURE, e.to_string()))?;
-        let mut tls = GoodixTlsSession::connect(&*usb, DEFAULT_PSK)
-            .map_err(|e| (GOODIX_533C_ERR_TLS, e.to_string()))?;
-        let background = calibrate(&*usb, &mut tls, &mut calib)
-            .map_err(|e| (GOODIX_533C_ERR_CAPTURE, e.to_string()))?;
+        let mut tls = match GoodixTlsSession::connect(&*usb, DEFAULT_PSK) {
+            Ok(tls) => tls,
+            Err(e) => {
+                // Sensor was reset/woken above; attempt best-effort sleep while preserving primary error.
+                let _ = usb.sleep_mode();
+                return Err((GOODIX_533C_ERR_TLS, e.to_string()));
+            }
+        };
+        let background = match calibrate(&*usb, &mut tls, &mut calib) {
+            Ok(bg) => bg,
+            Err(e) => {
+                let _ = usb.sleep_mode();
+                return Err((GOODIX_533C_ERR_CAPTURE, e.to_string()));
+            }
+        };
 
         let last_fdt_up_base = calib.fdt_base_down;
         Ok(Self {

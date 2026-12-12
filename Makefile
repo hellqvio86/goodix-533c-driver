@@ -72,17 +72,13 @@ install-libfprint-fedora: libfprint-fedora
 		echo "Error: goodix-533c-driver RPM is installed. Use 'sudo dnf install/upgrade' instead." >&2; \
 		exit 1; \
 	fi
-	@LIBFPRINT_NVR="$$(rpm -q --qf '%{VERSION}-%{RELEASE}' libfprint 2>/dev/null || echo unknown)"; \
-	BACKUP_DIR="/var/lib/goodix-533c"; \
-	BACKUP_FILE="$${BACKUP_DIR}/libfprint-2.so.2.0.0.$${LIBFPRINT_NVR}.bak"; \
-	sudo mkdir -p "$${BACKUP_DIR}"; \
-	if [ ! -f "$${BACKUP_FILE}" ] && [ -f /usr/lib64/libfprint-2.so.2.0.0 ]; then \
-		sudo cp -a /usr/lib64/libfprint-2.so.2.0.0 "$${BACKUP_FILE}"; \
-	fi
+	sudo install -d -m 0755 /usr/lib64/goodix-533c /etc/systemd/system/fprintd.service.d
 	sudo install -m 0755 dist/libfprint/libgoodix_533c.so.0 /usr/lib64/libgoodix_533c.so.0
 	sudo ln -sf libgoodix_533c.so.0 /usr/lib64/libgoodix_533c.so
-	sudo install -m 0755 dist/libfprint/libfprint-2.so.2.0.0 /usr/lib64/libfprint-2.so.2.0.0
-	sudo restorecon -v /usr/lib64/libgoodix_533c.so.0 /usr/lib64/libfprint-2.so.2.0.0
+	sudo install -m 0755 dist/libfprint/libfprint-2.so.2.0.0 /usr/lib64/goodix-533c/libfprint-2.so.2.0.0
+	sudo ln -sf libfprint-2.so.2.0.0 /usr/lib64/goodix-533c/libfprint-2.so.2
+	printf '[Service]\nEnvironment="LD_LIBRARY_PATH=/usr/lib64/goodix-533c"\n' | sudo tee /etc/systemd/system/fprintd.service.d/goodix-533c.conf >/dev/null
+	sudo restorecon -Rv /usr/lib64/libgoodix_533c.so.0 /usr/lib64/goodix-533c
 	@if command -v checkmodule >/dev/null 2>&1 && command -v semodule_package >/dev/null 2>&1 && command -v semodule >/dev/null 2>&1; then \
 		checkmodule -M -m -o dist/libfprint/goodix533c_fprintd.mod packaging/selinux/goodix533c_fprintd.te && \
 		semodule_package -o dist/libfprint/goodix533c_fprintd.pp -m dist/libfprint/goodix533c_fprintd.mod && \
@@ -90,24 +86,20 @@ install-libfprint-fedora: libfprint-fedora
 	fi
 	sudo ldconfig
 	sudo udevadm control --reload-rules
+	sudo systemctl daemon-reload
 	sudo systemctl restart fprintd
 	fprintd-list "$$USER"
 
 uninstall-libfprint-fedora:
-	@LIBFPRINT_NVR="$$(rpm -q --qf '%{VERSION}-%{RELEASE}' libfprint 2>/dev/null || echo unknown)"; \
-	BACKUP_FILE="/var/lib/goodix-533c/libfprint-2.so.2.0.0.$${LIBFPRINT_NVR}.bak"; \
-	if [ -f "$${BACKUP_FILE}" ]; then \
-		sudo install -m 0755 "$${BACKUP_FILE}" /usr/lib64/libfprint-2.so.2.0.0; \
-		sudo restorecon -v /usr/lib64/libfprint-2.so.2.0.0; \
-	else \
-		echo "No matching backup for libfprint $${LIBFPRINT_NVR}; reinstalling distro libfprint..." >&2; \
-		sudo dnf reinstall -y libfprint; \
-	fi
+	sudo rm -f /etc/systemd/system/fprintd.service.d/goodix-533c.conf
+	sudo rmdir /etc/systemd/system/fprintd.service.d 2>/dev/null || true
+	sudo rm -rf /usr/lib64/goodix-533c
 	@if command -v semodule >/dev/null 2>&1; then \
 		sudo semodule -r goodix533c_fprintd 2>/dev/null || true; \
 	fi
 	sudo rm -f /usr/lib64/libgoodix_533c.so /usr/lib64/libgoodix_533c.so.0
 	sudo ldconfig
+	sudo systemctl daemon-reload
 	sudo systemctl restart fprintd
 
 clean:

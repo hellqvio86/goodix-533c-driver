@@ -15,7 +15,7 @@ use aes::Aes128;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::protocol::{
     self, ProtocolError, CMD_REQUEST_TLS_CONNECTION, FLAGS_TLS_HANDSHAKE, USB_CHUNK_SIZE,
@@ -267,7 +267,7 @@ impl GoodixTlsSession {
             )));
         }
 
-        let plain = match decrypt_tls_record(
+        let mut plain = match decrypt_tls_record(
             &self.client_enc_key,
             &self.client_mac_key,
             self.client_seq,
@@ -284,6 +284,7 @@ impl GoodixTlsSession {
         self.client_seq = match self.client_seq.checked_add(1) {
             Some(next) => next,
             None => {
+                plain.zeroize();
                 self.poisoned = true;
                 return Err(TlsError::Decrypt("TLS sequence number overflow".into()));
             }
@@ -292,28 +293,37 @@ impl GoodixTlsSession {
     }
 
     /// Feed one or more encrypted TLS Application Data records from the MCU and decrypt all plaintext bytes.
+    ///
+    /// Incomplete records are buffered until more bytes arrive (`Ok(vec![])`). Any framing,
+    /// alert, record-type, authentication, or sequence-number error clears the receive buffer and
+    /// marks the session as `poisoned` (`TlsError::SessionPoisoned` on all subsequent calls).
     pub fn decrypt_record(&mut self, record: &[u8]) -> Result<Vec<u8>, TlsError> {
+        if self.poisoned {
+            return Err(TlsError::SessionPoisoned);
+        }
         if self.rx_buf.len().saturating_add(record.len()) > MAX_TLS_RECORD_LEN * 4 {
             self.rx_buf.clear();
+            self.poisoned = true;
             return Err(TlsError::Decrypt(
                 "TLS receive buffer exceeded limit".into(),
             ));
         }
         self.rx_buf.extend_from_slice(record);
-        let mut out = Vec::new();
+        let mut out = Zeroizing::new(Vec::new());
         loop {
             let next = match take_tls_record(&mut self.rx_buf, false) {
                 Ok(Some(v)) => v,
                 Ok(None) => break,
                 Err(err) => {
                     self.rx_buf.clear();
+                    self.poisoned = true;
                     return Err(err);
                 }
             };
             let (rec_type, payload) = next;
             match rec_type {
                 RECORD_APPLICATION_DATA => {
-                    let plain = match decrypt_tls_record(
+                    let mut plain = match decrypt_tls_record(
                         &self.client_enc_key,
                         &self.client_mac_key,
                         self.client_seq,
@@ -323,31 +333,40 @@ impl GoodixTlsSession {
                         Ok(p) => p,
                         Err(err) => {
                             self.rx_buf.clear();
+                            self.poisoned = true;
                             return Err(err);
                         }
                     };
                     // Advance sequence number strictly after authenticated decryption succeeds.
-                    self.client_seq = self
-                        .client_seq
-                        .checked_add(1)
-                        .ok_or_else(|| TlsError::Decrypt("TLS sequence number overflow".into()))?;
+                    self.client_seq = match self.client_seq.checked_add(1) {
+                        Some(next) => next,
+                        None => {
+                            plain.zeroize();
+                            self.rx_buf.clear();
+                            self.poisoned = true;
+                            return Err(TlsError::Decrypt("TLS sequence number overflow".into()));
+                        }
+                    };
                     out.extend_from_slice(&plain);
+                    plain.zeroize();
                 }
                 RECORD_ALERT => {
                     self.rx_buf.clear();
+                    self.poisoned = true;
                     return Err(TlsError::Decrypt(format!(
                         "received TLS alert during data phase: {payload:02x?}"
                     )));
                 }
                 other => {
                     self.rx_buf.clear();
+                    self.poisoned = true;
                     return Err(TlsError::Decrypt(format!(
                         "unexpected TLS record type {other} during data phase"
                     )));
                 }
             }
         }
-        Ok(out)
+        Ok(std::mem::take(&mut *out))
     }
 }
 
@@ -566,27 +585,29 @@ impl ServerHandshake {
     }
 
     fn derive_keys(&mut self) -> Result<(), TlsError> {
-        let mut premaster = build_psk_premaster(&self.psk);
+        let premaster = Zeroizing::new(build_psk_premaster(&self.psk));
         self.psk.zeroize();
 
         let mut ms_seed = [0u8; 64];
         ms_seed[..32].copy_from_slice(&self.client_random);
         ms_seed[32..].copy_from_slice(&self.server_random);
-        let mut ms = prf_sha256(&premaster, b"master secret", &ms_seed, 48)?;
+        let ms = Zeroizing::new(prf_sha256(&premaster, b"master secret", &ms_seed, 48)?);
         self.master_secret.copy_from_slice(&ms);
 
         let mut kb_seed = [0u8; 64];
         kb_seed[..32].copy_from_slice(&self.server_random);
         kb_seed[32..].copy_from_slice(&self.client_random);
-        let mut kb = prf_sha256(&self.master_secret, b"key expansion", &kb_seed, 96)?;
+        let kb = Zeroizing::new(prf_sha256(
+            &self.master_secret,
+            b"key expansion",
+            &kb_seed,
+            96,
+        )?);
         self.client_mac_key.copy_from_slice(&kb[0..32]);
         self.server_mac_key.copy_from_slice(&kb[32..64]);
         self.client_enc_key.copy_from_slice(&kb[64..80]);
         self.server_enc_key.copy_from_slice(&kb[80..96]);
 
-        premaster.zeroize();
-        ms.zeroize();
-        kb.zeroize();
         Ok(())
     }
 
@@ -594,13 +615,13 @@ impl ServerHandshake {
         if self.state != HandshakeState::AwaitClientFinished {
             return Err(TlsError::Handshake("unexpected client Finished".into()));
         }
-        let plain = decrypt_tls_record(
+        let plain = Zeroizing::new(decrypt_tls_record(
             &self.client_enc_key,
             &self.client_mac_key,
             self.client_seq,
             RECORD_HANDSHAKE,
             encrypted_record,
-        )?;
+        )?);
         self.client_seq += 1;
 
         let (msg_type, verify_data, raw_msg) = parse_handshake_msg(&plain)?;
@@ -611,12 +632,12 @@ impl ServerHandshake {
         }
 
         let transcript_hash = self.transcript.clone().finalize();
-        let expected = prf_sha256(
+        let expected = Zeroizing::new(prf_sha256(
             &self.master_secret,
             b"client finished",
             &transcript_hash,
             12,
-        )?;
+        )?);
         if !bool::from(verify_data.ct_eq(&expected)) {
             return Err(TlsError::Handshake(
                 "client Finished verification failed".into(),
@@ -627,8 +648,13 @@ impl ServerHandshake {
 
         // Compute Server Finished
         let server_hash = self.transcript.clone().finalize();
-        let server_verify = prf_sha256(&self.master_secret, b"server finished", &server_hash, 12)?;
-        let fin_msg = wrap_handshake_msg(HS_FINISHED, &server_verify);
+        let server_verify = Zeroizing::new(prf_sha256(
+            &self.master_secret,
+            b"server finished",
+            &server_hash,
+            12,
+        )?);
+        let fin_msg = Zeroizing::new(wrap_handshake_msg(HS_FINISHED, &server_verify));
         let encrypted_fin = encrypt_tls_record(
             &self.server_enc_key,
             &self.server_mac_key,
@@ -965,7 +991,7 @@ mod tests {
                 plaintext,
             )
             .unwrap();
-            self.client_seq += 1;
+            self.client_seq = self.client_seq.wrapping_add(1);
             wrap_tls_record(RECORD_APPLICATION_DATA, &enc).unwrap()
         }
     }
@@ -1122,37 +1148,51 @@ mod tests {
 
     #[test]
     fn cbc_padding_and_mac_failures_return_indistinguishable_error_and_preserve_seq() {
-        let (mut session, mut client) = run_loopback_handshake(DEFAULT_PSK, DEFAULT_PSK).unwrap();
-        let valid_rec = client.encrypt_app_data(b"goodix frame payload");
+        let (mut session_pad, mut client_pad) =
+            run_loopback_handshake(DEFAULT_PSK, DEFAULT_PSK).unwrap();
+        let valid_rec = client_pad.encrypt_app_data(b"goodix frame payload");
 
         // Tamper last byte (breaks CBC padding)
         let mut bad_pad = valid_rec.clone();
         let last = bad_pad.len() - 1;
         bad_pad[last] ^= 0x01;
         assert!(matches!(
-            session.decrypt_record(&bad_pad),
+            session_pad.decrypt_record(&bad_pad),
             Err(TlsError::RecordAuthFailed)
+        ));
+        assert_eq!(session_pad.client_seq, 1);
+        assert!(session_pad.is_poisoned());
+        assert!(matches!(
+            session_pad.decrypt_record(&valid_rec),
+            Err(TlsError::SessionPoisoned)
         ));
 
         // Tamper earlier ciphertext byte (breaks plaintext/MAC while keeping seq unchanged)
-        let mut bad_mac = valid_rec.clone();
+        let (mut session_mac, mut client_mac) =
+            run_loopback_handshake(DEFAULT_PSK, DEFAULT_PSK).unwrap();
+        let mut bad_mac = client_mac.encrypt_app_data(b"goodix frame payload");
         bad_mac[25] ^= 0x80;
         assert!(matches!(
-            session.decrypt_record(&bad_mac),
+            session_mac.decrypt_record(&bad_mac),
             Err(TlsError::RecordAuthFailed)
         ));
+        assert_eq!(session_mac.client_seq, 1);
+        assert!(session_mac.is_poisoned());
 
-        // Sequence number must NOT have advanced on failed records, so valid_rec still succeeds
+        // Valid record advances sequence number; replaying it fails and poisons the session
+        let (mut session_ok, mut client_ok) =
+            run_loopback_handshake(DEFAULT_PSK, DEFAULT_PSK).unwrap();
+        let ok_rec = client_ok.encrypt_app_data(b"goodix frame payload");
         assert_eq!(
-            session.decrypt_record(&valid_rec).unwrap(),
+            session_ok.decrypt_record(&ok_rec).unwrap(),
             b"goodix frame payload"
         );
-
-        // Replaying the same record must fail (sequence number advanced)
+        assert_eq!(session_ok.client_seq, 2);
         assert!(matches!(
-            session.decrypt_record(&valid_rec),
+            session_ok.decrypt_record(&ok_rec),
             Err(TlsError::RecordAuthFailed)
         ));
+        assert!(session_ok.is_poisoned());
     }
 
     #[test]
@@ -1211,5 +1251,75 @@ mod tests {
             Err(TlsError::Decrypt(_))
         ));
         assert!(session.is_poisoned());
+    }
+
+    #[test]
+    fn decrypt_record_poisons_session_on_alert_auth_failure_and_seq_overflow() {
+        // 1. Alert during data phase poisons session and returns SessionPoisoned afterwards.
+        let (mut session, mut client) = run_loopback_handshake(DEFAULT_PSK, DEFAULT_PSK).unwrap();
+        let alert = wrap_tls_record(RECORD_ALERT, &[2, 10]).unwrap();
+        assert!(matches!(
+            session.decrypt_record(&alert),
+            Err(TlsError::Decrypt(_))
+        ));
+        assert!(session.is_poisoned());
+        let valid = client.encrypt_app_data(b"after-alert");
+        assert!(matches!(
+            session.decrypt_record(&valid),
+            Err(TlsError::SessionPoisoned)
+        ));
+
+        // 2. Tampered record MAC in decrypt_record poisons session.
+        let (mut session, mut client) = run_loopback_handshake(DEFAULT_PSK, DEFAULT_PSK).unwrap();
+        let mut tampered = client.encrypt_app_data(b"hello");
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(matches!(
+            session.decrypt_record(&tampered),
+            Err(TlsError::RecordAuthFailed)
+        ));
+        assert!(session.is_poisoned());
+        assert!(matches!(
+            session.decrypt_record(&[]),
+            Err(TlsError::SessionPoisoned)
+        ));
+
+        // 3. Sequence number overflow poisons session.
+        let (mut session, mut client) = run_loopback_handshake(DEFAULT_PSK, DEFAULT_PSK).unwrap();
+        session.client_seq = u64::MAX;
+        client.client_seq = u64::MAX;
+        let overflow_rec = client.encrypt_app_data(b"overflow");
+        assert!(matches!(
+            session.decrypt_record(&overflow_rec),
+            Err(TlsError::Decrypt(_))
+        ));
+        assert!(session.is_poisoned());
+    }
+
+    #[test]
+    fn handshake_rejects_malformed_cke_ccs_and_finished() {
+        let mut hs = ServerHandshake::new(DEFAULT_PSK).unwrap();
+        let mut ch_body = Vec::new();
+        ch_body.extend_from_slice(&TLS_VERSION_1_2);
+        ch_body.extend_from_slice(&[0x22u8; 32]);
+        ch_body.push(0x00); // session_id len
+        ch_body.extend_from_slice(&2u16.to_be_bytes());
+        ch_body.extend_from_slice(&CIPHER_PSK_AES128_CBC_SHA256);
+        ch_body.push(1);
+        ch_body.push(0); // null compression
+        let ch_msg = wrap_handshake_msg(HS_CLIENT_HELLO, &ch_body);
+        assert!(hs.handle_client_hello(&ch_msg).is_ok());
+
+        // Malformed ClientKeyExchange (declared identity length exceeds body)
+        let bad_cke = wrap_handshake_msg(HS_CLIENT_KEY_EXCHANGE, &[0x00, 0x05, 0x41]);
+        assert!(hs.handle_client_key_exchange(&bad_cke).is_err());
+
+        // Valid ClientKeyExchange transitions to AwaitChangeCipherSpec
+        let good_cke = wrap_handshake_msg(HS_CLIENT_KEY_EXCHANGE, &[0x00, 0x00]);
+        assert!(hs.handle_client_key_exchange(&good_cke).is_ok());
+
+        // Invalid ChangeCipherSpec payload (must be [0x01])
+        assert!(hs.handle_change_cipher_spec(&[0x02]).is_err());
+        assert!(hs.handle_change_cipher_spec(&[]).is_err());
     }
 }

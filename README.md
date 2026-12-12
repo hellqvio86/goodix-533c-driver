@@ -60,7 +60,7 @@ sudo dnf install --nogpgcheck ./goodix-533c-driver-*.fc45.x86_64.rpm
 
 The RPM installs everything needed out of the box:
 - `goodix-533c-driver` CLI and `libgoodix_533c.so`
-- Patched `libfprint-2.so.2.0.0` in `/usr/lib64/goodix-533c/` + `/etc/ld.so.conf.d/goodix-533c-x86_64.conf` (does not conflict with Fedora's `libfprint` RPM and survives `dnf upgrade`)
+- Patched `libfprint-2.so.2.0.0` in `/usr/lib64/goodix-533c/` + `fprintd.service` systemd drop-in (`/usr/lib/systemd/system/fprintd.service.d/goodix-533c.conf`) so only `fprintd` loads it — system-wide `libfprint` resolution is unchanged and survives `dnf upgrade`
 - `udev` rule + `goodix533c_fprintd` SELinux policy module, and restarts `fprintd`
 
 To enroll and verify right away:
@@ -171,7 +171,7 @@ make fmt
 
 ## 🛡️ Threat Model & Security Notes
 
-- **All-zero factory PSK**: Goodix `27c6:533c` sensors ship with an all-zero 32-byte PSK. `verify_default_psk` confirms the sensor reports the expected factory SHA-256, but **does not** authenticate the USB peer against a physical attacker who spoofs `27c6:533c` with a USB gadget and replays captured/synthetic images to `fprintd` → PAM.
+- **All-zero factory PSK & USB trust boundary**: Goodix `27c6:533c` sensors ship with an all-zero 32-byte PSK. `verify_default_psk` confirms the sensor reports the expected factory SHA-256, but **does not** authenticate the USB peer against a physical or local attacker who spoofs `27c6:533c` with a USB gadget and replays captured/synthetic images to `fprintd` → PAM. Captured fingerprints must not be treated as trustworthy identity evidence when the USB bus or device can be malicious.
 - **Root-only default access**: The default udev rule (`udev/60-goodix-533c.rules`) does **not** grant `uaccess` to unprivileged session processes, so arbitrary user processes cannot read raw biometric frames or send raw USB opcodes.
 - **Opcode allowlist**: `encode_mcu_message` enforces `ALLOWED_OPCODES` in code and rejects flash-erase (`0xa4`), PSK-write (`0xe0`), firmware-write (`0xf0`), and sensor-register-write (`0x80`) opcodes.
 - **Biometric files**: CLI `capture` / `capture-cal` write PGMs with mode `0600`, refuse symlinks, and refuse overwriting existing files without `--force`.
@@ -182,7 +182,7 @@ make fmt
 
 - **Permission denied opening USB device**: Reload udev rules (`sudo udevadm control --reload-rules && sudo udevadm trigger -s usb -a idVendor=27c6`) or re-plug / reboot.
 - **`PSK mismatch` error**: This driver currently only supports sensors with the factory all-zero PSK (the standard Dell XPS 15 9500 factory state) and intentionally refuses to overwrite device flash.
-- **Fedora `dnf upgrade` overwrote `libfprint`**: Pin `excludepkgs=libfprint` in `/etc/dnf/libdnf5.conf.d/99-goodix-533c-libfprint.conf` or re-run `make install-libfprint-fedora`.
+- **Distro `libfprint` stays untouched**: `goodix-533c-driver` scopes its patched `libfprint-2.so.2.0.0` to `fprintd.service` via `LD_LIBRARY_PATH` in `/usr/lib/systemd/system/fprintd.service.d/goodix-533c.conf`, so `dnf upgrade` of Fedora's `libfprint` will not overwrite it.
 - **Poor match rate**: Press firmly and flat on the sensor during enrollment, lifting cleanly between scans (`fprintd-delete "$USER" && fprintd-enroll`).
 
 ---
