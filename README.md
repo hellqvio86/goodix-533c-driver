@@ -5,7 +5,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/hellqvio86/goodix-533c-driver)](https://github.com/hellqvio86/goodix-533c-driver/releases/latest)
 [![GitHub Downloads](https://img.shields.io/github/downloads/hellqvio86/goodix-533c-driver/total)](https://github.com/hellqvio86/goodix-533c-driver/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B%20(2021%20edition)-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B%20(2021%20edition)-orange.svg)](https://www.rust-lang.org/)
 
 🦀 Open-source **Rust** Linux driver and `libfprint` plugin for the Goodix `27c6:533c` (`GF5288_GM168SEC_APP_13016`, 53xc family) USB fingerprint sensor, verified on the Dell XPS 15 9500 — no proprietary vendor blobs shipped!
 
@@ -18,7 +18,7 @@
 - 🦀 **Pure-Rust USB & protocol core (`goodix_533c`)**: USB bulk transport (`nusb 0.2`) with persistent receive framing, Goodix outer/inner MCU framing, pure-Rust TLS 1.2 PSK (`TLS_PSK_WITH_AES_128_CBC_SHA256` via RustCrypto with `zeroize` — zero OpenSSL dependency!), GF5288 OTP calibration, stateful FDT down/up detection, 4×4 sub-grid equalization + 17×17 local high-pass filter, and 12-bit image capture.
 - 🔌 **Hardened C-ABI shared library (`libgoodix_533c.so`)**: Exported via `src/ffi.rs` + `include/goodix_533c.h` with structured status codes, `goodix_533c_last_error()`, and `catch_unwind` FFI safety.
 - 🧩 **`libfprint` `FpImageDevice` driver (`libfprint/goodix533c.c`)**: Integrates cleanly with `fprintd`, KDE Plasma, GNOME, and PAM, with 2× bilinear upscaling (`216×176`) for NBIS `mindtct` minutiae matching.
-- 📦 **Automated Releases**: Every release publishes Fedora RPM, Debian/Ubuntu DEB, Fedora `libfprint` tarball, and `SHA256SUMS.txt` on [GitHub Releases](https://github.com/hellqvio86/goodix-533c-driver/releases).
+- 📦 **Automated Releases & Signed Mirror**: Every `v*` tag publishes Fedora RPM, Debian/Ubuntu DEB, `libfprint` tarballs, CycloneDX SBOM, SLSA provenance attestations, and `SHA256SUMS.txt` on [GitHub Releases](https://github.com/hellqvio86/goodix-533c-driver/releases), plus a GPG-signed DNF & APT repository on [GitHub Pages](https://hellqvio86.github.io/goodix-533c-driver/).
 - 🛡️ **Hardware-safe by design**: Read-only against sensor flash — never sends firmware-update or PSK-overwrite commands. Assumes the factory all-zero default PSK and verifies its SHA-256 hash on open.
 
 ---
@@ -37,27 +37,25 @@ Only **`27c6:533c`** (`GF5288_GM168SEC_APP_13016`) is enabled by default in enum
 
 ## 🚀 Quick Install on Fedora 45 (with `fprintd` / KDE Plasma)
 
-### Option A: Prebuilt RPM (Recommended / Fastest)
+### Option A: GPG-Signed DNF / APT Mirror (Recommended / Fastest)
 
-No `git clone`, Rust toolchain, or Docker/Podman required.
-
-Download `goodix-533c-driver-*.fc45.x86_64.rpm` (and `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/hellqvio86/goodix-533c-driver/releases/latest) and install it:
-
-```bash
-sudo dnf install ./goodix-533c-driver-*.fc45.x86_64.rpm
-```
-
-Or enable the **GPG-signed DNF / APT mirror** (published on every `v*` release via GitHub Pages):
+No `git clone`, Rust toolchain, or Docker/Podman required — packages and repository metadata are GPG-signed in CI (`A82F6E2084013AD6CD77B0EFCD8B47830B689C49`):
 
 ```bash
 # Fedora (DNF)
 sudo curl -fsSL https://hellqvio86.github.io/goodix-533c-driver/goodix-533c.repo -o /etc/yum.repos.d/goodix-533c.repo
-sudo dnf install goodix-533c-driver
+sudo dnf install -y goodix-533c-driver
 
 # Debian / Ubuntu (APT)
 sudo curl -fsSL https://hellqvio86.github.io/goodix-533c-driver/goodix-533c-archive-keyring.gpg -o /usr/share/keyrings/goodix-533c-archive-keyring.gpg
 echo "deb [signed-by=/usr/share/keyrings/goodix-533c-archive-keyring.gpg] https://hellqvio86.github.io/goodix-533c-driver/deb bookworm main" | sudo tee /etc/apt/sources.list.d/goodix-533c.list
-sudo apt update && sudo apt install goodix-533c-driver
+sudo apt update && sudo apt install -y goodix-533c-driver
+```
+
+Or download `goodix-533c-driver-*.fc45.x86_64.rpm` directly from [GitHub Releases](https://github.com/hellqvio86/goodix-533c-driver/releases/latest) (verify with `SHA256SUMS.txt` or `gh attestation verify`):
+
+```bash
+sudo dnf install --nogpgcheck ./goodix-533c-driver-*.fc45.x86_64.rpm
 ```
 
 The RPM installs everything needed out of the box:
@@ -199,7 +197,7 @@ make fmt
 - `libfprint/goodix533c.c` — Upstream-style `libfprint` `FpImageDevice` driver with 2× bilinear upscaling & `AWAIT_FINGER_OFF`
 - `src/main.rs` — CLI (`probe`, `info`, `tls-test`, `capture-cal`, `capture`)
 - `packaging/` — Containerized Fedora RPM, Debian DEB, and Fedora `libfprint` build specs
-- `udev/60-goodix-533c.rules` — Fedora `uaccess` udev rule for non-root USB access
+- `udev/60-goodix-533c.rules` — Root-only default udev rule (see `udev/60-goodix-533c-cli.rules` for opt-in `uaccess`)
 - `notes/` — Clean-room USB descriptor, binary analysis, and wire protocol documentation
 - `todo.md` — Phased roadmap & remaining polish items
 
