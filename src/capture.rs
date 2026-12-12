@@ -770,4 +770,36 @@ mod tests {
         assert!(write_pgm_u12(&invalid_path, 1, 1, &[4096]).is_err());
         assert!(!invalid_path.exists());
     }
+
+    #[test]
+    fn boundary_and_constant_frames_do_not_panic_or_overflow() {
+        let zeros = vec![0u16; SENSOR_PIXELS];
+        let maxes = vec![4095u16; SENSOR_PIXELS];
+        let constant = vec![2048u16; SENSOR_PIXELS];
+
+        assert_eq!(
+            normalize_with_background(&zeros, &zeros).len(),
+            SENSOR_PIXELS
+        );
+        assert_eq!(
+            normalize_with_background(&maxes, &zeros).len(),
+            SENSOR_PIXELS
+        );
+        assert_eq!(
+            normalize_with_background(&zeros, &maxes).len(),
+            SENSOR_PIXELS
+        );
+        assert_eq!(
+            normalize_with_background(&constant, &constant).len(),
+            SENSOR_PIXELS
+        );
+
+        // Short / malformed 12-bit packed inputs must not panic
+        assert!(decode_12bit_image(&[]).is_empty());
+        assert!(decode_12bit_image(&[0xaa, 0xbb]).is_empty());
+        assert_eq!(
+            decode_12bit_image(&vec![0xffu8; PACKED_IMAGE_BYTES]).len(),
+            SENSOR_PIXELS
+        );
+    }
 }

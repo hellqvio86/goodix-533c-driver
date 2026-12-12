@@ -50,26 +50,12 @@ jobs:
           grep -oE 'goodix_533c_[a-z0-9_]+\s*\(' include/goodix_533c.h | sed 's/(//' | tr -d ' ' | sort -u > /tmp/header_syms.txt
           diff -u /tmp/header_syms.txt /tmp/exported_syms.txt
 
-      - name: Verify C header compiles and links against libgoodix_533c.so.0 under ASan/UBSan
+      - name: Verify C integration test compiles and links against libgoodix_533c.so.0 under ASan/UBSan
         run: |
           cp target/release/libgoodix_533c.so target/release/libgoodix_533c.so.0
-          cat <<'EOF' > /tmp/c_smoke.c
-          #include "goodix_533c.h"
-          #include <assert.h>
-          int main(void) {
-              assert(goodix_533c_abi_version() == GOODIX_533C_ABI_VERSION);
-              assert(goodix_533c_width() == 108);
-              assert(goodix_533c_height() == 88);
-              assert(goodix_533c_open_ex(NULL) == GOODIX_533C_ERR_INVALID_ARG);
-              assert(goodix_533c_last_error_code() == GOODIX_533C_ERR_INVALID_ARG);
-              assert(goodix_533c_wait_finger_up(NULL, 10) == GOODIX_533C_ERR_INVALID_ARG);
-              assert(goodix_533c_last_error_code() == GOODIX_533C_ERR_INVALID_ARG);
-              goodix_533c_close(NULL);
-              return 0;
-          }
-          EOF
-          gcc -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude /tmp/c_smoke.c -Ltarget/release -l:libgoodix_533c.so.0 -Wl,-rpath,'$ORIGIN' -o /tmp/c_smoke
-          LD_LIBRARY_PATH=target/release ASAN_OPTIONS=detect_leaks=0 /tmp/c_smoke
+          gcc -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/c_integration.c -Ltarget/release -l:libgoodix_533c.so.0 -Wl,-rpath,'$ORIGIN' -o /tmp/c_integration
+          LD_LIBRARY_PATH=target/release ASAN_OPTIONS=detect_leaks=0 /tmp/c_integration
+          python3 -m py_compile libfprint/patch-libfprint.py packaging/generate-sbom.py packaging/sync-changelog.py
 
       - name: Verify zero OpenSSL dynamic linkage
         run: |
