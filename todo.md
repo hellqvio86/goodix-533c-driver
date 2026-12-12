@@ -425,3 +425,41 @@ handling — keep them.
 - Whether `removable` reads `fixed` for the internal sensor (P1.3).
 - Whether the background frame helps normalization at all (P2.3).
 - Which `libfprint-2.so.2` `fprintd` actually loads after an RPM install (P1.2).
+
+
+---
+
+## Mirror & Package Repository Plan (0.3.6+)
+
+Goal: publish GPG-signed DNF (Fedora) and APT (Debian/Ubuntu) package repositories so users can `dnf install` / `apt install` and `upgrade` without `--nogpgcheck`, followed by native Fedora COPR and upstream `libfprint` submission.
+
+### Phase 1 — GPG-Signed GitHub Pages DNF & APT Mirror (Zero Infra)
+
+- [ ] **M1.1 Create dedicated release GPG signing key**
+  - Generate an offline-backed release signing key (RSA-4096 or Ed25519).
+  - Add `GPG_PRIVATE_KEY` (and `GPG_PASSPHRASE` if used) to GitHub Actions repository secrets (and enable GitHub Pages source = GitHub Actions).
+- [x] **M1.2 Sign RPM & generate DNF repo metadata in CI** (`.github/workflows/ci.yml`, `packaging/build-mirror.sh`)
+  - `publish-mirror` job runs on `refs/tags/v*` after `release`, imports `GPG_PRIVATE_KEY`, signs `*.rpm` with `rpmsign --addsign`, runs `createrepo_c`, and signs `repodata/repomd.xml.asc`.
+- [x] **M1.3 Generate & sign APT repo metadata in CI** (`.github/workflows/ci.yml`, `packaging/build-mirror.sh`)
+  - Generates `/deb/bookworm/` (`pool/main/`, `Packages{,.gz}`, `Release`), signs `Release.gpg` + `InRelease`, and exports `RPM-GPG-KEY-goodix-533c` + `goodix-533c-archive-keyring.gpg`.
+  - Optional: bundle `libfprint-2.so.2.0.0` + `/etc/ld.so.conf.d/goodix-533c.conf` in `packaging/Dockerfile.deb` (or a companion `goodix-533c-libfprint` `.deb`) so Debian/Ubuntu users get single-command `apt install`.
+- [ ] **M1.4 Deploy mirror to GitHub Pages & verify end-to-end**
+  - `publish-mirror` deploys via `actions/upload-pages-artifact` + `actions/deploy-pages` and `README.md` documents DNF & APT setup.
+  - **Acceptance**: `sudo dnf install goodix-533c-driver` succeeds on Fedora 45 without `--nogpgcheck`, and `sudo apt update && sudo apt install goodix-533c-driver` succeeds on Debian Bookworm without `--allow-insecure-repositories`.
+
+### Phase 2 — Fedora COPR (Native Fedora Multi-Release Mirror)
+
+- [ ] **M2.1 Make RPM build self-contained & offline for COPR mock builders**
+  - COPR builders have no network access during `%build`, whereas `packaging/Dockerfile.rpm` currently runs `cargo build --release --locked` (crates.io) and `git clone` (`libfprint`).
+  - Add a CI/Makefile target to produce a vendored source tarball (`cargo vendor` + `.cargo/config.toml` + `libfprint` at `LIBFPRINT_COMMIT` from `packaging/pins.env`).
+  - Update `packaging/goodix-533c-driver.spec` with full `BuildRequires` (`rust`, `cargo`, `meson`, `ninja-build`, `glib2-devel`, `libgusb-devel`, `pixman-devel`, `nss-devel`, `systemd-devel`, `libgudev-devel`, `checkpolicy`, `policycoreutils`) and run `cargo build --release --offline` + `meson`/`ninja` inside `%build`.
+- [ ] **M2.2 Automate COPR builds on `v*` tags**
+  - Create COPR project `hellqvio86/goodix-533c` targeting active Fedora releases + Rawhide (`x86_64`).
+  - Store COPR API credentials in GitHub Secrets and run `copr-cli build` from `.github/workflows/ci.yml` on `refs/tags/v*`.
+  - **Acceptance**: `sudo dnf copr enable hellqvio86/goodix-533c && sudo dnf install goodix-533c-driver` installs and enables `fprintd` on a clean Fedora host.
+
+### Phase 3 — Upstream `libfprint` (Long-Term)
+
+- [ ] **M3.1 Upstream `libfprint/goodix533c.c` to `freedesktop/libfprint`**
+  - Eliminates the need to ship a patched `libfprint-2.so.2.0.0` override in `/usr/lib64/goodix-533c/`.
+  - Once landed in distro `libfprint`, `goodix-533c-driver` can be submitted as a standard Rust + C-ABI library package to Fedora and Debian official repositories.

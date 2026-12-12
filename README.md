@@ -47,6 +47,19 @@ Download `goodix-533c-driver-*.fc45.x86_64.rpm` (and `SHA256SUMS.txt`) from [Git
 sudo dnf install ./goodix-533c-driver-*.fc45.x86_64.rpm
 ```
 
+Or enable the **GPG-signed DNF / APT mirror** (published on every `v*` release via GitHub Pages):
+
+```bash
+# Fedora (DNF)
+sudo curl -fsSL https://hellqvio86.github.io/goodix-533c-driver/goodix-533c.repo -o /etc/yum.repos.d/goodix-533c.repo
+sudo dnf install goodix-533c-driver
+
+# Debian / Ubuntu (APT)
+sudo curl -fsSL https://hellqvio86.github.io/goodix-533c-driver/goodix-533c-archive-keyring.gpg -o /usr/share/keyrings/goodix-533c-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/goodix-533c-archive-keyring.gpg] https://hellqvio86.github.io/goodix-533c-driver/deb bookworm main" | sudo tee /etc/apt/sources.list.d/goodix-533c.list
+sudo apt update && sudo apt install goodix-533c-driver
+```
+
 The RPM installs everything needed out of the box:
 - `goodix-533c-driver` CLI and `libgoodix_533c.so`
 - Patched `libfprint-2.so.2.0.0` in `/usr/lib64/goodix-533c/` + `/etc/ld.so.conf.d/goodix-533c-x86_64.conf` (does not conflict with Fedora's `libfprint` RPM and survives `dnf upgrade`)

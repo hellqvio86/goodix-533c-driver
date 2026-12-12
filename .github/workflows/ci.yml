@@ -264,3 +264,61 @@ jobs:
               --title "goodix-533c-driver ${TAG}" \
               --generate-notes
           fi
+
+  publish-mirror:
+    name: Publish GPG-Signed DNF & APT Mirror (GitHub Pages)
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download RPM artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: goodix-533c-driver-rpm
+          path: release-assets
+
+      - name: Download DEB artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: goodix-533c-driver-deb
+          path: release-assets
+
+      - name: Install RPM and APT repository tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            rpm \
+            createrepo-c \
+            dpkg-dev \
+            apt-utils \
+            gnupg
+
+      - name: Build and GPG-sign DNF & APT mirror
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          . packaging/pins.env
+          export FEDORA_VERSION
+          export DEBIAN_CODENAME=bookworm
+          export SITE_BASE_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+          ./packaging/build-mirror.sh release-assets mirror-site
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: mirror-site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
