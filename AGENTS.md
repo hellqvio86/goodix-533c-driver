@@ -14,7 +14,7 @@ Open-source **Rust** Linux driver, CLI, C-ABI shared library (`libgoodix_533c.so
 
 ## 3. Rust Best Practices
 
-- **Edition & MSRV**: Target **Rust 2021 edition** with **MSRV 1.88** (`Cargo.toml` `rust-version = "1.88"`). Avoid nightly or post-1.88 syntax.
+- **Edition & MSRV**: Target **Rust 2021 edition** with **MSRV 1.89** (`Cargo.toml` `rust-version = "1.89"`). Avoid nightly or post-1.89 syntax.
 - **Zero production panics**: Never use `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, or unchecked indexing (`slice[i]`) on untrusted/device data in non-test code. Propagate typed errors (`Result<T, E>`).
 - **Structured errors**: Use domain-specific error enums (`ProtocolError`, `UsbError`, `TlsError`, `CaptureError`) implementing `std::fmt::Display`, `std::error::Error`, and `From` conversions. Never swallow errors silently with `let _ = ...` unless explicitly documented (e.g., best-effort cleanup on close).
 - **Minimal dependencies**: Keep `Cargo.toml` lean (`nusb` + RustCrypto `aes`/`cbc`/`hmac`/`sha2`/`getrandom`/`subtle` — zero OpenSSL / C crypto dependencies). Avoid adding heavy crates when stdlib suffices. Always keep `Cargo.lock` synchronized (`cargo build --release --locked` is enforced in container builds).

@@ -4,10 +4,9 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockEncryptMut, KeyIvInit};
+use aes::cipher::{BlockModeEncrypt, KeyIvInit};
 use aes::Aes128;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 use goodix_533c::capture::{PACKED_IMAGE_BYTES, SENSOR_PIXELS};
@@ -113,7 +112,7 @@ fn encrypt_record(
 
     let mut enc = Aes128CbcEnc::new(enc_key.into(), (&iv).into());
     for chunk in buf[16..].as_chunks_mut::<16>().0 {
-        enc.encrypt_block_mut(GenericArray::from_mut_slice(chunk));
+        enc.encrypt_block(chunk.into());
     }
     buf
 }

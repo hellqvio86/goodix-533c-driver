@@ -10,10 +10,9 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
 
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use aes::Aes128;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -384,7 +383,7 @@ struct ServerHandshake {
 impl ServerHandshake {
     fn new(psk: [u8; 32]) -> Result<Self, TlsError> {
         let mut server_random = [0u8; 32];
-        getrandom::getrandom(&mut server_random)
+        getrandom::fill(&mut server_random)
             .map_err(|e| TlsError::Handshake(format!("RNG failed: {e}")))?;
         Ok(Self {
             state: HandshakeState::AwaitClientHello,
@@ -727,7 +726,7 @@ fn encrypt_tls_record(
 ) -> Result<Vec<u8>, TlsError> {
     let mac = record_mac(mac_key, seq, content_type, plaintext)?;
     let mut iv = [0u8; BLOCK_LEN];
-    getrandom::getrandom(&mut iv).map_err(|e| TlsError::Handshake(format!("RNG failed: {e}")))?;
+    getrandom::fill(&mut iv).map_err(|e| TlsError::Handshake(format!("RNG failed: {e}")))?;
 
     let unpadded_len = plaintext.len() + MAC_LEN;
     let pad_len = BLOCK_LEN - (unpadded_len % BLOCK_LEN);
@@ -741,7 +740,7 @@ fn encrypt_tls_record(
 
     let mut enc = Aes128CbcEnc::new(enc_key.into(), (&iv).into());
     for chunk in buf[BLOCK_LEN..].as_chunks_mut::<BLOCK_LEN>().0 {
-        enc.encrypt_block_mut(GenericArray::from_mut_slice(chunk));
+        enc.encrypt_block(chunk.into());
     }
     Ok(buf)
 }
@@ -764,11 +763,13 @@ fn decrypt_tls_record(
     {
         return Err(TlsError::RecordAuthFailed);
     }
-    let iv = &ciphertext[..BLOCK_LEN];
+    let iv: &[u8; BLOCK_LEN] = ciphertext[..BLOCK_LEN]
+        .try_into()
+        .map_err(|_| TlsError::RecordAuthFailed)?;
     let mut data = ciphertext[BLOCK_LEN..].to_vec();
     let mut dec = Aes128CbcDec::new(enc_key.into(), iv.into());
     for chunk in data.as_chunks_mut::<BLOCK_LEN>().0 {
-        dec.decrypt_block_mut(GenericArray::from_mut_slice(chunk));
+        dec.decrypt_block(chunk.into());
     }
 
     let data_len = data.len();
