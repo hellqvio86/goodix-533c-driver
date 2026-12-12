@@ -111,7 +111,7 @@ jobs:
         run: make rpm
 
       - name: Upload RPM artifact
-        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: goodix-533c-driver-rpm
           path: dist/*.rpm
@@ -131,7 +131,7 @@ jobs:
         run: make deb
 
       - name: Upload DEB artifact
-        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: goodix-533c-driver-deb
           path: dist/*.deb
@@ -155,7 +155,7 @@ jobs:
             -C dist/libfprint libfprint-2.so.2.0.0 libgoodix_533c.so.0
 
       - name: Upload Fedora libfprint artifact
-        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: goodix-533c-libfprint-fedora
           path: dist/goodix-533c-libfprint-*.tar.gz
@@ -179,7 +179,7 @@ jobs:
             -C dist/libfprint-debian libfprint-2.so.2.0.0 libgoodix_533c.so.0
 
       - name: Upload Debian libfprint artifact
-        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: goodix-533c-libfprint-debian
           path: dist/goodix-533c-libfprint-*-debian-*.tar.gz
