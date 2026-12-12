@@ -55,6 +55,8 @@ jobs:
           cp target/release/libgoodix_533c.so target/release/libgoodix_533c.so.0
           gcc -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/c_integration.c -Ltarget/release -l:libgoodix_533c.so.0 -Wl,-rpath,'$ORIGIN' -o /tmp/c_integration
           LD_LIBRARY_PATH=target/release ASAN_OPTIONS=detect_leaks=0 /tmp/c_integration
+          gcc -Wall -Wextra -Werror -fsanitize=address,undefined -pthread -Itests/mock_fprint -Iinclude tests/mock_fprint/test_lifecycle.c -Ltarget/release -l:libgoodix_533c.so.0 -Wl,-rpath,'$ORIGIN' -o /tmp/libfprint_lifecycle
+          LD_LIBRARY_PATH=target/release ASAN_OPTIONS=detect_leaks=0 /tmp/libfprint_lifecycle
           python3 -m py_compile libfprint/patch-libfprint.py packaging/generate-sbom.py packaging/sync-changelog.py
 
       - name: Verify zero OpenSSL dynamic linkage

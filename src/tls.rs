@@ -506,12 +506,20 @@ impl ServerHandshake {
             }
             let mut pos = ext_offset + 2;
             let end = pos + ext_total;
+            let mut seen_ext_types = Vec::new();
             while pos < end {
                 if pos + 4 > end {
                     return Err(TlsError::Handshake(
                         "truncated ClientHello extension header".into(),
                     ));
                 }
+                let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+                if seen_ext_types.contains(&ext_type) {
+                    return Err(TlsError::Handshake(format!(
+                        "duplicate ClientHello extension type {ext_type:#06x}"
+                    )));
+                }
+                seen_ext_types.push(ext_type);
                 let elen = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
                 pos += 4;
                 if pos + elen > end {
@@ -1321,5 +1329,50 @@ mod tests {
         // Invalid ChangeCipherSpec payload (must be [0x01])
         assert!(hs.handle_change_cipher_spec(&[0x02]).is_err());
         assert!(hs.handle_change_cipher_spec(&[]).is_err());
+
+        // ClientHello negative cases: session_id > 32, odd cipher_suites, missing null compression,
+        // duplicate extension
+        let mut bad_sid = Vec::new();
+        bad_sid.extend_from_slice(&TLS_VERSION_1_2);
+        bad_sid.extend_from_slice(&[0x11u8; 32]);
+        bad_sid.push(33); // > 32
+        bad_sid.extend_from_slice(&[0u8; 33]);
+        assert!(ServerHandshake::new(DEFAULT_PSK)
+            .unwrap()
+            .handle_client_hello(&wrap_handshake_msg(HS_CLIENT_HELLO, &bad_sid))
+            .is_err());
+
+        let mut odd_cs = Vec::new();
+        odd_cs.extend_from_slice(&TLS_VERSION_1_2);
+        odd_cs.extend_from_slice(&[0x11u8; 32]);
+        odd_cs.push(0);
+        odd_cs.extend_from_slice(&3u16.to_be_bytes());
+        odd_cs.extend_from_slice(&[0x00, 0xae, 0x00]);
+        assert!(ServerHandshake::new(DEFAULT_PSK)
+            .unwrap()
+            .handle_client_hello(&wrap_handshake_msg(HS_CLIENT_HELLO, &odd_cs))
+            .is_err());
+
+        let mut no_null_comp = Vec::new();
+        no_null_comp.extend_from_slice(&TLS_VERSION_1_2);
+        no_null_comp.extend_from_slice(&[0x11u8; 32]);
+        no_null_comp.push(0);
+        no_null_comp.extend_from_slice(&2u16.to_be_bytes());
+        no_null_comp.extend_from_slice(&CIPHER_PSK_AES128_CBC_SHA256);
+        no_null_comp.push(1);
+        no_null_comp.push(1); // deflate only, no null compression
+        assert!(ServerHandshake::new(DEFAULT_PSK)
+            .unwrap()
+            .handle_client_hello(&wrap_handshake_msg(HS_CLIENT_HELLO, &no_null_comp))
+            .is_err());
+
+        let mut dup_ext = ch_body.clone();
+        dup_ext.extend_from_slice(&8u16.to_be_bytes()); // total ext len = 8
+        dup_ext.extend_from_slice(&[0x00, 0x0d, 0x00, 0x00]); // ext 0x000d
+        dup_ext.extend_from_slice(&[0x00, 0x0d, 0x00, 0x00]); // duplicate ext 0x000d
+        assert!(ServerHandshake::new(DEFAULT_PSK)
+            .unwrap()
+            .handle_client_hello(&wrap_handshake_msg(HS_CLIENT_HELLO, &dup_ext))
+            .is_err());
     }
 }

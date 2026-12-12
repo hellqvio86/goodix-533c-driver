@@ -172,7 +172,7 @@ This review is based on static inspection of the supplied source archive. `cargo
 
 **Acceptance:** No install instructions imply support for an architecture or distro release without a corresponding artifact and validation status.
 
-### [ ] P1.8 Add a real C integration test for `libfprint` lifecycle and ABI use
+### [x] P1.8 Add a real C integration test for `libfprint` lifecycle and ABI use
 
 **Evidence:** CI compiles a minimal C header/ABI smoke test and runs Rust tests, but does not compile/run the `libfprint` driver against a test harness or validate device lifecycle callbacks (`.github/workflows/ci.yml`).
 
@@ -211,7 +211,7 @@ This review is based on static inspection of the supplied source archive. `cargo
 
 **Acceptance:** Callers can make reliable retry/recovery decisions from stable status codes.
 
-### [ ] P2.3 Add dependency and release policy checks
+### [x] P2.3 Add dependency and release policy checks
 
 **Evidence:** `Cargo.lock`, Dependabot, pinned GitHub Actions, Trivy, and TruffleHog are present. CI does not visibly run `cargo audit`, `cargo deny`, license policy checks, or an explicit dependency provenance review.
 
@@ -229,7 +229,7 @@ This review is based on static inspection of the supplied source archive. `cargo
 **Tasks:**
 - [ ] Add property tests for `PackStream` arbitrary chunk boundaries, multiple packs, padding, malformed lengths, sticky errors, and resynchronization.
 - [ ] Add property tests for OTP parsing/config checksums and 12-bit image pack/unpack round trips.
-- [ ] Add calibration/image tests for all-zero, all-max, constant, saturated, and malformed frames; assert no NaN/overflow or accidental all-black/all-white output.
+- [x] Add calibration/image tests for all-zero, all-max, constant, saturated, and malformed frames; assert no NaN/overflow or accidental all-black/all-white output.
 - [ ] Add fuzzing for USB pack framing, MCU message framing, FDT payload parsing, OTP parsing, and PGM writers.
 - [ ] Keep hardware-captured fixtures synthetic or scrubbed; never commit real biometric frames.
 

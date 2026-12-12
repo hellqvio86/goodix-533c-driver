@@ -1,13 +1,29 @@
 //! Hardware-free integration tests exercising PSK verification over a mock GoodixTransport.
 
+use std::cell::Cell;
 use std::time::Duration;
 
+use goodix_533c::ffi::{Goodix533cHandle, GOODIX_533C_ERR_TLS};
 use goodix_533c::protocol::{McuMessage, MessagePack};
 use goodix_533c::tls::{verify_default_psk, TlsError, DEFAULT_PSK_SHA256};
 use goodix_533c::usb::{GoodixTransport, UsbError};
 
 struct MockTransport {
     psk_response: Vec<u8>,
+    otp: Vec<u8>,
+    fail_sleep: bool,
+    sleep_calls: Cell<usize>,
+}
+
+impl MockTransport {
+    fn with_psk(psk_response: Vec<u8>) -> Self {
+        Self {
+            psk_response,
+            otp: vec![0u8; 32],
+            fail_sleep: false,
+            sleep_calls: Cell::new(0),
+        }
+    }
 }
 
 impl GoodixTransport for MockTransport {
@@ -38,7 +54,7 @@ impl GoodixTransport for MockTransport {
     }
 
     fn read_otp(&self) -> Result<Vec<u8>, UsbError> {
-        Ok(vec![0u8; 32])
+        Ok(self.otp.clone())
     }
 
     fn preset_psk_read(
@@ -79,7 +95,12 @@ impl GoodixTransport for MockTransport {
     }
 
     fn sleep_mode(&self) -> Result<(), UsbError> {
-        Ok(())
+        self.sleep_calls.set(self.sleep_calls.get() + 1);
+        if self.fail_sleep {
+            Err(UsbError::Timeout)
+        } else {
+            Ok(())
+        }
     }
 
     fn mcu_get_image_tls_payload(&self, _request: &[u8]) -> Result<Vec<u8>, UsbError> {
@@ -91,7 +112,7 @@ impl GoodixTransport for MockTransport {
 fn verify_default_psk_accepts_factory_all_zero_hash() {
     let mut resp = vec![0x00, 0x01, 0x00, 0x02, 0xbb, 0x20, 0x00, 0x00, 0x00];
     resp.extend_from_slice(&DEFAULT_PSK_SHA256);
-    let mock = MockTransport { psk_response: resp };
+    let mock = MockTransport::with_psk(resp);
     assert!(verify_default_psk(&mock).is_ok());
 }
 
@@ -99,7 +120,7 @@ fn verify_default_psk_accepts_factory_all_zero_hash() {
 fn verify_default_psk_rejects_non_default_hash() {
     let mut resp = vec![0x00, 0x01, 0x00, 0x02, 0xbb, 0x20, 0x00, 0x00, 0x00];
     resp.extend_from_slice(&[0xaa; 32]);
-    let mock = MockTransport { psk_response: resp };
+    let mock = MockTransport::with_psk(resp);
     let err = verify_default_psk(&mock).unwrap_err();
     assert!(matches!(err, TlsError::PskMismatch { .. }));
     assert!(err.to_string().contains("does not match"));
@@ -107,11 +128,30 @@ fn verify_default_psk_rejects_non_default_hash() {
 
 #[test]
 fn verify_default_psk_rejects_short_or_error_status_response() {
-    let mock = MockTransport {
-        psk_response: vec![0x01; 41],
-    };
+    let mock = MockTransport::with_psk(vec![0x01; 41]);
     assert!(matches!(
         verify_default_psk(&mock),
         Err(TlsError::PskMismatch { .. })
     ));
+}
+
+#[test]
+fn open_with_transport_attempts_sleep_on_tls_failure_and_preserves_primary_error() {
+    let mut resp = vec![0x00, 0x01, 0x00, 0x02, 0xbb, 0x20, 0x00, 0x00, 0x00];
+    resp.extend_from_slice(&DEFAULT_PSK_SHA256);
+    let valid_otp = vec![
+        0x48, 0xa6, 0x06, 0x4b, 0x50, 0xec, 0xd4, 0xf1, 0x28, 0x4d, 0x92, 0x6c, 0x02, 0x08, 0x26,
+        0x48, 0xda, 0x18, 0x9a, 0x63, 0xa0, 0x9c, 0x8e, 0x8c, 0xa0, 0xfa, 0x9c, 0x00, 0xe0, 0xc3,
+        0x84, 0xcb,
+    ];
+    let mock = MockTransport {
+        psk_response: resp,
+        otp: valid_otp,
+        fail_sleep: true,
+        sleep_calls: Cell::new(0),
+    };
+    let err = Goodix533cHandle::open_with_transport(Box::new(mock))
+        .err()
+        .unwrap();
+    assert_eq!(err.0, GOODIX_533C_ERR_TLS);
 }

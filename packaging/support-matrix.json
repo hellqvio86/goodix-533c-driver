@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "usb_device": {
+    "vid": "27c6",
+    "pid": "533c",
+    "firmware_tested": "GF5288_GM168SEC_APP_13016",
+    "unsupported_sibling_pids": ["538c", "530c", "5840"]
+  },
+  "targets": [
+    {
+      "distro": "fedora",
+      "version": "45",
+      "arch": "x86_64",
+      "rust_build": true,
+      "package_build": "rpm",
+      "libfprint_bundle": "included_in_rpm",
+      "install_tested": true,
+      "hardware_tested": true
+    },
+    {
+      "distro": "debian",
+      "version": "bookworm",
+      "arch": "amd64",
+      "rust_build": true,
+      "package_build": "deb",
+      "libfprint_bundle": "separate_tarball",
+      "install_tested": false,
+      "hardware_tested": false
+    }
+  ]
+}
