@@ -435,9 +435,8 @@ Goal: publish GPG-signed DNF (Fedora) and APT (Debian/Ubuntu) package repositori
 
 ### Phase 1 — GPG-Signed GitHub Pages DNF & APT Mirror (Zero Infra)
 
-- [ ] **M1.1 Create dedicated release GPG signing key**
-  - Generate an offline-backed release signing key (RSA-4096 or Ed25519).
-  - Add `GPG_PRIVATE_KEY` (and `GPG_PASSPHRASE` if used) to GitHub Actions repository secrets (and enable GitHub Pages source = GitHub Actions).
+- [x] **M1.1 Create dedicated release GPG signing key**
+  - Generated RSA-4096 release signing key (`A82F6E2084013AD6CD77B0EFCD8B47830B689C49`), stored `GPG_PRIVATE_KEY` in GitHub Actions repository secrets, and enabled GitHub Pages (`build_type: workflow`).
 - [x] **M1.2 Sign RPM & generate DNF repo metadata in CI** (`.github/workflows/ci.yml`, `packaging/build-mirror.sh`)
   - `publish-mirror` job runs on `refs/tags/v*` after `release`, imports `GPG_PRIVATE_KEY`, signs `*.rpm` with `rpmsign --addsign`, runs `createrepo_c`, and signs `repodata/repomd.xml.asc`.
 - [x] **M1.3 Generate & sign APT repo metadata in CI** (`.github/workflows/ci.yml`, `packaging/build-mirror.sh`)

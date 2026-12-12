@@ -3,6 +3,10 @@
 All notable changes to `goodix-533c-driver` are documented in this file.
 This file drives both the RPM `%changelog` (via `packaging/sync-changelog.py`) and GitHub Release notes.
 
+## [0.3.7] - 2026-12-12
+- Publish GPG-signed DNF (Fedora) and APT (Debian/Ubuntu) package repositories via GitHub Pages (`packaging/build-mirror.sh` + `publish-mirror` CI job).
+- Document DNF and APT mirror installation commands in `README.md`.
+
 ## [0.3.6] - 2026-12-12
 - Upgrade RustCrypto dependencies (`aes` 0.9, `cbc` 0.2, `hmac` 0.13, `sha2` 0.11) and `getrandom` 0.4, migrating TLS 1.2 PSK record/RNG calls to `cipher` 0.5, `hmac::KeyInit`, and `getrandom::fill`.
 - Bump minimum supported Rust version (MSRV) to `1.89` to match `aes` 0.9.4.
