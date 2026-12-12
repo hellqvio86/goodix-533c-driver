@@ -99,7 +99,8 @@ fn encrypt_record(
     hdr[11..13].copy_from_slice(&(plaintext.len() as u16).to_be_bytes());
     let mac = hmac_sha256(mac_key, &[&hdr, plaintext]);
 
-    let iv = [0x11u8; 16];
+    let mut iv = [0u8; 16];
+    getrandom::fill(&mut iv).expect("RNG failed");
     let unpadded = plaintext.len() + 32;
     let pad_len = 16 - (unpadded % 16);
     let pad_byte = (pad_len - 1) as u8;

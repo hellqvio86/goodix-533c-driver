@@ -379,6 +379,15 @@ enum HandshakeState {
     Established,
 }
 
+#[derive(ZeroizeOnDrop)]
+struct DerivedKeys {
+    master_secret: [u8; 48],
+    client_mac_key: [u8; 32],
+    server_mac_key: [u8; 32],
+    client_enc_key: [u8; 16],
+    server_enc_key: [u8; 16],
+}
+
 /// Sans-I/O TLS 1.2 `PSK-AES128-CBC-SHA256` server handshake state machine.
 /// All secret material is zeroized on drop.
 #[derive(ZeroizeOnDrop)]
@@ -390,11 +399,7 @@ struct ServerHandshake {
     server_random: [u8; 32],
     #[zeroize(skip)]
     transcript: Sha256,
-    master_secret: [u8; 48],
-    client_mac_key: [u8; 32],
-    server_mac_key: [u8; 32],
-    client_enc_key: [u8; 16],
-    server_enc_key: [u8; 16],
+    keys: Option<DerivedKeys>,
     client_seq: u64,
     server_seq: u64,
 }
@@ -410,11 +415,7 @@ impl ServerHandshake {
             client_random: [0u8; 32],
             server_random,
             transcript: Sha256::new(),
-            master_secret: [0u8; 48],
-            client_mac_key: [0u8; 32],
-            server_mac_key: [0u8; 32],
-            client_enc_key: [0u8; 16],
-            server_enc_key: [0u8; 16],
+            keys: None,
             client_seq: 0,
             server_seq: 0,
         })
@@ -600,21 +601,35 @@ impl ServerHandshake {
         ms_seed[..32].copy_from_slice(&self.client_random);
         ms_seed[32..].copy_from_slice(&self.server_random);
         let ms = Zeroizing::new(prf_sha256(&premaster, b"master secret", &ms_seed, 48)?);
-        self.master_secret.copy_from_slice(&ms);
+        let master_secret: [u8; 48] = ms
+            .as_slice()
+            .try_into()
+            .map_err(|_| TlsError::Handshake("invalid master secret length".into()))?;
 
         let mut kb_seed = [0u8; 64];
         kb_seed[..32].copy_from_slice(&self.server_random);
         kb_seed[32..].copy_from_slice(&self.client_random);
-        let kb = Zeroizing::new(prf_sha256(
-            &self.master_secret,
-            b"key expansion",
-            &kb_seed,
-            96,
-        )?);
-        self.client_mac_key.copy_from_slice(&kb[0..32]);
-        self.server_mac_key.copy_from_slice(&kb[32..64]);
-        self.client_enc_key.copy_from_slice(&kb[64..80]);
-        self.server_enc_key.copy_from_slice(&kb[80..96]);
+        let kb = Zeroizing::new(prf_sha256(&master_secret, b"key expansion", &kb_seed, 96)?);
+        let client_mac_key: [u8; 32] = kb[0..32]
+            .try_into()
+            .map_err(|_| TlsError::Handshake("invalid key block".into()))?;
+        let server_mac_key: [u8; 32] = kb[32..64]
+            .try_into()
+            .map_err(|_| TlsError::Handshake("invalid key block".into()))?;
+        let client_enc_key: [u8; 16] = kb[64..80]
+            .try_into()
+            .map_err(|_| TlsError::Handshake("invalid key block".into()))?;
+        let server_enc_key: [u8; 16] = kb[80..96]
+            .try_into()
+            .map_err(|_| TlsError::Handshake("invalid key block".into()))?;
+
+        self.keys = Some(DerivedKeys {
+            master_secret,
+            client_mac_key,
+            server_mac_key,
+            client_enc_key,
+            server_enc_key,
+        });
 
         Ok(())
     }
@@ -623,9 +638,13 @@ impl ServerHandshake {
         if self.state != HandshakeState::AwaitClientFinished {
             return Err(TlsError::Handshake("unexpected client Finished".into()));
         }
+        let keys = self
+            .keys
+            .as_ref()
+            .ok_or_else(|| TlsError::Handshake("missing derived TLS keys".into()))?;
         let plain = Zeroizing::new(decrypt_tls_record(
-            &self.client_enc_key,
-            &self.client_mac_key,
+            &keys.client_enc_key,
+            &keys.client_mac_key,
             self.client_seq,
             RECORD_HANDSHAKE,
             encrypted_record,
@@ -641,7 +660,7 @@ impl ServerHandshake {
 
         let transcript_hash = self.transcript.clone().finalize();
         let expected = Zeroizing::new(prf_sha256(
-            &self.master_secret,
+            &keys.master_secret,
             b"client finished",
             &transcript_hash,
             12,
@@ -657,15 +676,15 @@ impl ServerHandshake {
         // Compute Server Finished
         let server_hash = self.transcript.clone().finalize();
         let server_verify = Zeroizing::new(prf_sha256(
-            &self.master_secret,
+            &keys.master_secret,
             b"server finished",
             &server_hash,
             12,
         )?);
         let fin_msg = Zeroizing::new(wrap_handshake_msg(HS_FINISHED, &server_verify));
         let encrypted_fin = encrypt_tls_record(
-            &self.server_enc_key,
-            &self.server_mac_key,
+            &keys.server_enc_key,
+            &keys.server_mac_key,
             self.server_seq,
             RECORD_HANDSHAKE,
             &fin_msg,
@@ -680,9 +699,13 @@ impl ServerHandshake {
     }
 
     fn into_session(self, rx_buf: Vec<u8>) -> GoodixTlsSession {
+        let (client_mac_key, client_enc_key) = match self.keys.as_ref() {
+            Some(keys) => (keys.client_mac_key, keys.client_enc_key),
+            None => ([0u8; 32], [0u8; 16]),
+        };
         GoodixTlsSession {
-            client_mac_key: self.client_mac_key,
-            client_enc_key: self.client_enc_key,
+            client_mac_key,
+            client_enc_key,
             client_seq: self.client_seq,
             rx_buf,
             poisoned: false,
@@ -1052,14 +1075,10 @@ mod tests {
         kb_seed[..32].copy_from_slice(&server_random);
         kb_seed[32..].copy_from_slice(&client_random);
         let kb = prf_sha256(&ms, b"key expansion", &kb_seed, 96).unwrap();
-        let mut client_mac_key = [0u8; 32];
-        let mut server_mac_key = [0u8; 32];
-        let mut client_enc_key = [0u8; 16];
-        let mut server_enc_key = [0u8; 16];
-        client_mac_key.copy_from_slice(&kb[0..32]);
-        server_mac_key.copy_from_slice(&kb[32..64]);
-        client_enc_key.copy_from_slice(&kb[64..80]);
-        server_enc_key.copy_from_slice(&kb[80..96]);
+        let client_mac_key: [u8; 32] = kb[0..32].try_into().unwrap();
+        let server_mac_key: [u8; 32] = kb[32..64].try_into().unwrap();
+        let client_enc_key: [u8; 16] = kb[64..80].try_into().unwrap();
+        let server_enc_key: [u8; 16] = kb[80..96].try_into().unwrap();
 
         let chash = client_transcript.clone().finalize();
         let cfin_verify = prf_sha256(&ms, b"client finished", &chash, 12).unwrap();
