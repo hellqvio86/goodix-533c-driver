@@ -36,3 +36,18 @@ Source package: `libfprint-2-tod1-goodix_0.0.6-0ubuntu1~somerville1_amd64.deb` (
 4. **Host-side Matching / Enrollment**:
    - `AlgEnrollstartInterface`, `AlgUpdateEnrollstatusInterface`, `AlgEnrollFinishInterface`, `AlgDiscardEnrollInterface`
    - Uses `fpi_device_enroll_progress`, `fpi_device_verify_report`, `fpi_print_set_type`
+
+## Firmware Provisioning Flow (`../mcu/Geneva/UpdateFirmware.c`)
+
+Observed in `0x1e440`–`0x1e610`, `0x26110` (`write_app`), `0x25c50`, and `0xf2e0`:
+
+1. **IAP Switch (`TESTAPP` / `FARFRRAPP` / `TESTIAP`)**:
+   - When the reported firmware string is `TESTAPP` or `FARFRRAPP`, the driver switches the MCU into bootloader (`IAP`) mode, sleeps `1000 ms`, and verifies the bootloader version (e.g. `MILAN_GM168SEC_IAP_10007`).
+   - If the bootloader matches (`IAP is equal, write APP`), it proceeds to flash `GF5288_GM168SEC_APP_13016` (embedded in `.rodata` prefixed by a 1-byte length `0x19` + version string).
+2. **Firmware Framing & `0xf0` Chunking (`0x26110` + `0x25c50`)**:
+   - Strips the 26-byte version prefix (`[0x19, "GF5288_GM168SEC_APP_13016"]`) and 4-byte trailer, leaving `payload_len` bytes.
+   - Prepends a 12-byte image header: `[hdr_crc32: u32 LE, payload_len: u32 LE, payload_crc32: u32 LE]`, where `hdr_crc32` covers bytes `[4..12]` and both CRCs use CRC-32/MPEG-2 (`0xf2e0`: poly `0x04c11db7`, init `0xffffffff`, no reflection, no final XOR).
+   - Streams the framed image in 256-byte (`0x100`) chunks via opcode `0xf0`, each prefixed with `[offset: u32 LE, chunk_len: u32 LE, target_type: u32 LE (= 2)]`.
+3. **Commit (`0xf4`) & PSK (`0xe0`)**:
+   - Computes a 32-byte digest (`0xcc700`) of the framed image and sends it via opcode `0xf4` to verify/commit the flashed application.
+   - Runs `PresetPskWriteKey` (`0xe0`) and resets the MCU so it re-enumerates running `GF5288_GM168SEC_APP_13016`.

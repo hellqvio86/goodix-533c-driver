@@ -278,7 +278,27 @@ impl GoodixUsb {
         expect_data: bool,
     ) -> Result<(Ack, Option<McuMessage>), UsbError> {
         let packet = protocol::encode_mcu_usb_packet(command, payload, true)?;
-        self.write_raw(&packet)?;
+        self.send_encoded_command(command, &packet, expect_data)
+    }
+
+    /// Send a provisioning-only MCU command (`0xa4`, `0xf0`, `0xf4`), verify ACK, and return reply.
+    pub fn send_provision_command(
+        &self,
+        command: u8,
+        payload: &[u8],
+        expect_data: bool,
+    ) -> Result<(Ack, Option<McuMessage>), UsbError> {
+        let packet = protocol::encode_provision_usb_packet(command, payload)?;
+        self.send_encoded_command(command, &packet, expect_data)
+    }
+
+    fn send_encoded_command(
+        &self,
+        command: u8,
+        packet: &[u8],
+        expect_data: bool,
+    ) -> Result<(Ack, Option<McuMessage>), UsbError> {
+        self.write_raw(packet)?;
 
         let ack_msg = self.read_mcu_message(true)?;
         let ack = protocol::verify_ack_message(&ack_msg, command)?;

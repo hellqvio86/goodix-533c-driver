@@ -26,6 +26,14 @@ pub const CMD_ACK: u8 = 0xb0;
 pub const CMD_REQUEST_TLS_CONNECTION: u8 = 0xd0;
 pub const CMD_PRESET_PSK_READ_R: u8 = 0xe4;
 
+/// Provisioning-only opcodes, excluded from `ALLOWED_OPCODES` and only reachable
+/// through the explicit opt-in `provision` CLI flow.
+pub const CMD_MCU_ERASE_APP: u8 = 0xa4;
+pub const CMD_WRITE_FIRMWARE: u8 = 0xf0;
+pub const CMD_COMMIT_FIRMWARE: u8 = 0xf4;
+
+pub const PROVISION_OPCODES: &[u8] = &[CMD_MCU_ERASE_APP, CMD_WRITE_FIRMWARE, CMD_COMMIT_FIRMWARE];
+
 /// Strictly allowlisted MCU command opcodes that this driver is permitted to encode/send.
 /// Flash/firmware/PSK-write opcodes (`0xa4` MCU_ERASE_APP, `0xe0` PRESET_PSK_WRITE_R,
 /// `0xf0` WRITE_FIRMWARE, `0x80` WRITE_SENSOR_REGISTER) are intentionally excluded.
@@ -263,7 +271,16 @@ pub fn encode_mcu_message(
     payload: &[u8],
     use_checksum: bool,
 ) -> Result<Vec<u8>, ProtocolError> {
-    if !ALLOWED_OPCODES.contains(&command) {
+    encode_mcu_message_with_allowlist(command, payload, use_checksum, ALLOWED_OPCODES)
+}
+
+fn encode_mcu_message_with_allowlist(
+    command: u8,
+    payload: &[u8],
+    use_checksum: bool,
+    allowlist: &[u8],
+) -> Result<Vec<u8>, ProtocolError> {
+    if !allowlist.contains(&command) {
         return Err(ProtocolError::ForbiddenCommand(command));
     }
     let len_plus_1 = u16::try_from(payload.len().saturating_add(1))
@@ -340,7 +357,17 @@ pub fn encode_mcu_usb_packet(
     use_checksum: bool,
 ) -> Result<Vec<u8>, ProtocolError> {
     let inner = encode_mcu_message(command, payload, use_checksum)?;
-    let mut packed = encode_message_pack(FLAGS_MESSAGE_PROTOCOL, &inner)?;
+    pack_and_pad_usb(&inner)
+}
+
+/// Encode a provisioning-only MCU command (`0xa4`, `0xf0`, `0xf4`) into a 64-byte-padded USB packet.
+pub fn encode_provision_usb_packet(command: u8, payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+    let inner = encode_mcu_message_with_allowlist(command, payload, true, PROVISION_OPCODES)?;
+    pack_and_pad_usb(&inner)
+}
+
+fn pack_and_pad_usb(inner: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+    let mut packed = encode_message_pack(FLAGS_MESSAGE_PROTOCOL, inner)?;
     let rem = packed.len() % USB_CHUNK_SIZE;
     if rem != 0 {
         packed.resize(packed.len() + (USB_CHUNK_SIZE - rem), 0);

@@ -93,5 +93,6 @@ Every MCU command (except `NOP`, where ACK is optional) returns a `0xb0` ACK mes
 | `0x80` | `WRITE_SENSOR_REGISTER` | Sensor register write (excluded from allowlist) |
 | `0xa4` | `MCU_ERASE_APP` | Erases MCU application firmware |
 | `0xe0` | `PRESET_PSK_WRITE_R` | Overwrites stored PSK in flash |
-| `0xf0` | `WRITE_FIRMWARE` | Flashes MCU firmware |
+| `0xf0` | `WRITE_FIRMWARE` | Flashes MCU firmware in `0x100`-byte chunks (`[offset(u32), len(u32), type(u32)=2, data...]`) |
+| `0xf4` | `COMMIT_FIRMWARE` | Verifies/commits flashed firmware with 32-byte digest |
 | `0x70`, `0xc4`, `0xf6` | `SWITCH_TO_IDLE` / `SET_DRV_STATE` / `GET_IAP_VERSION` | Unused (excluded from allowlist) |

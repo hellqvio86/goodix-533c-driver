@@ -5,6 +5,7 @@ use nusb::MaybeFuture;
 pub mod capture;
 pub mod ffi;
 pub mod protocol;
+pub mod provision;
 pub mod tls;
 pub mod usb;
 

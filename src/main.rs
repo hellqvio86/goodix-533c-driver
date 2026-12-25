@@ -10,6 +10,9 @@ use goodix_533c::capture::{
     write_pgm_u8_with_force, CalibrationParams, SENSOR_HEIGHT, SENSOR_WIDTH,
 };
 use goodix_533c::find_devices;
+use goodix_533c::provision::{
+    build_framed_app, commit_digest, extract_app_from_tod_so, firmware_chunks, flash_app_to_device,
+};
 use goodix_533c::tls::{verify_default_psk, GoodixTlsSession, DEFAULT_PSK};
 use goodix_533c::usb::GoodixUsb;
 
@@ -60,6 +63,13 @@ enum CliAction {
         out_path: PathBuf,
         verbose: bool,
         force: bool,
+    },
+    Provision {
+        device: Option<(u8, u8)>,
+        from_tod_so: PathBuf,
+        yes_flash: bool,
+        force: bool,
+        verbose: bool,
     },
 }
 
@@ -324,11 +334,16 @@ fn print_usage() {
     println!("  tls-test               Verify PSK and run live TLS 1.2 PSK handshake");
     println!("  capture-cal [OUT.pgm]  Capture background calibration frame (no finger)");
     println!("  capture [OUT.pgm]      Wait for finger and capture fingerprint PGM");
+    println!("  provision --from-tod-so PATH");
+    println!("                         Extract GF5288_GM168SEC_APP_13016 from a local vendor .so");
+    println!("                         (dry-run by default; pass --yes-flash to write flash)");
     println!("Options:");
     println!("  --device BUS:ADDR      Select a specific USB device (e.g. 1:3)");
     println!("  --timeout SECS         Finger wait timeout in seconds (1..=3600, default: 15)");
     println!("  --raw                  Write raw 12-bit PGM instead of normalized 8-bit");
-    println!("  --force                Overwrite an existing output file (refuses symlinks)");
+    println!("  --force                Overwrite an existing output file / allow re-flash");
+    println!("  --from-tod-so PATH     Path to local libfprint-tod-goodix-53xc-0.0.6.so");
+    println!("  --yes-flash            Actually write firmware to sensor flash (TESTAPP/IAP)");
     println!("  -v, --verbose          Print step-by-step protocol and calibration diagnostics");
 }
 
@@ -342,6 +357,8 @@ where
     let mut raw_12bit = false;
     let mut verbose = false;
     let mut force = false;
+    let mut from_tod_so: Option<PathBuf> = None;
+    let mut yes_flash = false;
     let mut positional: Vec<String> = Vec::new();
 
     while let Some(arg) = iter.next() {
@@ -375,6 +392,16 @@ where
             }
             "--raw" => raw_12bit = true,
             "--force" => force = true,
+            "--yes-flash" => yes_flash = true,
+            "--from-tod-so" => {
+                if from_tod_so.is_some() {
+                    return Err(CliError::usage("--from-tod-so specified more than once"));
+                }
+                let val = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--from-tod-so requires a file path"))?;
+                from_tod_so = Some(PathBuf::from(val));
+            }
             other if other.starts_with('-') => {
                 return Err(CliError::usage(format!("Unknown option: {other}")));
             }
@@ -443,6 +470,23 @@ where
                 force,
             })
         }
+        Some("provision") => {
+            if positional.len() > 1 {
+                return Err(CliError::usage(
+                    "provision does not accept positional arguments",
+                ));
+            }
+            let so_path = from_tod_so.ok_or_else(|| {
+                CliError::usage("provision requires --from-tod-so <path-to-tod.so>")
+            })?;
+            Ok(CliAction::Provision {
+                device,
+                from_tod_so: so_path,
+                yes_flash,
+                force,
+                verbose,
+            })
+        }
         Some(other) => Err(CliError::usage(format!("Unknown subcommand: {other}"))),
     }
 }
@@ -473,7 +517,56 @@ fn run() -> Result<(), CliError> {
             verbose,
             force,
         ),
+        CliAction::Provision {
+            device,
+            from_tod_so,
+            yes_flash,
+            force,
+            verbose,
+        } => cmd_provision(device, from_tod_so, yes_flash, force, verbose),
     }
+}
+
+fn cmd_provision(
+    device: Option<(u8, u8)>,
+    from_tod_so: PathBuf,
+    yes_flash: bool,
+    force: bool,
+    verbose: bool,
+) -> Result<(), CliError> {
+    let so_bytes = std::fs::read(&from_tod_so).map_err(|err| {
+        CliError::runtime(format!("Failed to read '{}': {err}", from_tod_so.display()))
+    })?;
+    let raw_blob = extract_app_from_tod_so(&so_bytes)
+        .map_err(|err| CliError::runtime(format!("Failed to extract firmware: {err}")))?;
+    let framed = build_framed_app(&raw_blob)
+        .map_err(|err| CliError::runtime(format!("Failed to frame firmware: {err}")))?;
+    let chunks = firmware_chunks(&framed.framed_bytes);
+    let mac = commit_digest(&framed.framed_bytes, &DEFAULT_PSK);
+
+    println!("Extracted firmware : {}", framed.version);
+    println!("Payload size       : {} bytes", framed.payload_len);
+    println!(
+        "CRCs (MPEG-2)      : header=0x{:08x}, payload=0x{:08x}",
+        framed.header_crc32, framed.payload_crc32
+    );
+    println!(
+        "Framed image       : {} bytes ({} chunks of <= 256 bytes)",
+        framed.framed_bytes.len(),
+        chunks.len()
+    );
+    println!("Commit HMAC (0xf4) : {}", hex(&mac));
+
+    if !yes_flash {
+        println!("Dry-run complete (no USB writes performed). Pass --yes-flash to write to sensor flash.");
+        return Ok(());
+    }
+
+    let dev = open_device(device, verbose)?;
+    let new_fw = flash_app_to_device(&dev, &framed, &mac, force)
+        .map_err(|err| CliError::runtime(format!("Provisioning failed: {err}")))?;
+    println!("Provisioning complete; sensor now reports: {new_fw}");
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -519,10 +612,29 @@ mod tests {
                 force: true,
             }
         );
+        assert_eq!(
+            parse(&[
+                "provision",
+                "--from-tod-so",
+                "/tmp/tod.so",
+                "--yes-flash",
+                "--force"
+            ])
+            .unwrap(),
+            CliAction::Provision {
+                device: None,
+                from_tod_so: PathBuf::from("/tmp/tod.so"),
+                yes_flash: true,
+                force: true,
+                verbose: false,
+            }
+        );
     }
 
     #[test]
     fn rejects_invalid_flags_values_and_duplicates() {
+        assert!(parse(&["provision"]).is_err());
+        assert!(parse(&["provision", "--from-tod-so"]).is_err());
         assert!(parse(&["--device"]).is_err());
         assert!(parse(&["--device", "bad"]).is_err());
         assert!(parse(&["--device", "1:3", "--device", "1:4", "info"]).is_err());
