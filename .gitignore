@@ -5,6 +5,7 @@ blob/
 !packaging/Dockerfile.deb
 !packaging/Dockerfile.rpm
 *.so
+!vendor/libfprint-tod-goodix-53xc-0.0.6.so
 *.so.*
 *.tar.*
 
