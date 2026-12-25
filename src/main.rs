@@ -336,7 +336,7 @@ fn print_usage() {
     println!("  capture [OUT.pgm]      Wait for finger and capture fingerprint PGM");
     println!("  provision --from-tod-so PATH");
     println!("                         Extract GF5288_GM168SEC_APP_13016 from a local vendor .so");
-    println!("                         (dry-run by default; pass --yes-flash to write flash)");
+    println!("                         (dry-run by default; --yes-flash is experimental, use at own risk)");
     println!("Options:");
     println!("  --device BUS:ADDR      Select a specific USB device (e.g. 1:3)");
     println!("  --timeout SECS         Finger wait timeout in seconds (1..=3600, default: 15)");
@@ -558,10 +558,12 @@ fn cmd_provision(
     println!("Commit HMAC (0xf4) : {}", hex(&mac));
 
     if !yes_flash {
-        println!("Dry-run complete (no USB writes performed). Pass --yes-flash to write to sensor flash.");
+        println!("Dry-run complete (no USB writes performed).");
+        println!("WARNING: --yes-flash is experimental (untested on live TESTAPP hardware) — use at your own risk.");
         return Ok(());
     }
 
+    eprintln!("WARNING: Flashing sensor firmware (--yes-flash) is experimental and untested on live TESTAPP hardware. Use at your own risk.");
     let dev = open_device(device, verbose)?;
     let new_fw = flash_app_to_device(&dev, &framed, &mac, force)
         .map_err(|err| CliError::runtime(format!("Provisioning failed: {err}")))?;
