@@ -152,7 +152,14 @@ fn cmd_info(device: Option<(u8, u8)>, verbose: bool) -> Result<(), CliError> {
         .map_err(|err| CliError::runtime(format!("NOP failed: {err}")))?;
 
     match dev.firmware_version() {
-        Ok(fw) => println!("Firmware version : {fw}"),
+        Ok(fw) => {
+            println!("Firmware version : {fw}");
+            if fw.contains("TESTAPP") {
+                eprintln!(
+                    "Note             : {fw} is an unprovisioned factory/test firmware; provision once to GF5288_GM168SEC_APP_13016 (see README Troubleshooting)"
+                );
+            }
+        }
         Err(err) => eprintln!("Firmware version : error ({err})"),
     }
 
@@ -225,8 +232,11 @@ fn cmd_capture(
     let otp = dev
         .read_otp()
         .map_err(|err| CliError::runtime(format!("OTP read failed: {err}")))?;
-    let mut calib = CalibrationParams::from_otp(&otp)
-        .map_err(|err| CliError::runtime(format!("OTP calibration failed: {err}")))?;
+    let mut calib = CalibrationParams::from_otp(&otp).map_err(|err| {
+        CliError::runtime(format!(
+            "OTP calibration failed: {err} (if `info` reports `TESTAPP` firmware, the sensor is unprovisioned — see README Troubleshooting)"
+        ))
+    })?;
     vlog(
         verbose,
         format!(

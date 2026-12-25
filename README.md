@@ -30,6 +30,7 @@ Only **`27c6:533c`** (`GF5288_GM168SEC_APP_13016`) is enabled by default in enum
 | Target | Hardware / Revision | Status | Notes |
 | --- | --- | --- | --- |
 | **Fedora 45 (x86_64, KDE Plasma 6)** | Dell XPS 15 9500, `27c6:533c` (`GF5288_GM168SEC_APP_13016`), `libfprint v1.94.100` | ✅ **Verified** | Live `probe`, `info`, `tls-test`, `capture`, `fprintd-enroll`, `fprintd-verify`, KDE lock screen, and `sudo` PAM |
+| **Fedora 45 (x86_64)** | Dell XPS 13 9300, `27c6:533c` (`GF5288_GM168SEC_APP_13016`), `libfprint v1.94.100` | ✅ **Verified** | Reported working in [#15](https://github.com/hellqvio86/goodix-533c-driver/issues/15) (units shipping with `GF5288_GM168_TESTAPP_10016` must be provisioned once first; see Troubleshooting) |
 | **Debian Bookworm (amd64)** | `libfprint v1.94.100` container build | 🔧 **Build-tested** | `.deb` and `libfprint` tarball built in CI; not yet validated on live Debian/Ubuntu hardware |
 | **Other Goodix 53xc PIDs** | `27c6:538c`, `530c`, `5840` | ⚠️ **Untested / Disabled** | Not enabled by default; requires hardware protocol/calibration verification |
 
@@ -182,6 +183,7 @@ make fmt
 
 - **Permission denied opening USB device**: Reload udev rules (`sudo udevadm control --reload-rules && sudo udevadm trigger -s usb -a idVendor=27c6`) or re-plug / reboot.
 - **`PSK mismatch` error**: This driver currently only supports sensors with the factory all-zero PSK (the standard Dell XPS 15 9500 factory state) and intentionally refuses to overwrite device flash.
+- **`OTP checksum mismatch` / `TESTAPP` firmware (e.g. `GF5288_GM168_TESTAPP_10016`)**: Some units (such as certain Dell XPS 13 9300 laptops) ship in an unprovisioned factory/test state with `TESTAPP` firmware, an empty OTP calibration block, and an uninitialized TLS key even if `0xe4` reports the all-zero PSK hash. Because this driver is strictly read-only against sensor flash, run Goodix's TOD driver (`libfprint-tod-goodix` 53xc) or Windows Hello **once** to provision the sensor to `GF5288_GM168SEC_APP_13016`, after which `goodix-533c-driver` works out of the box (see [#15](https://github.com/hellqvio86/goodix-533c-driver/issues/15)).
 - **Distro `libfprint` stays untouched**: `goodix-533c-driver` scopes its patched `libfprint-2.so.2.0.0` to `fprintd.service` via `LD_LIBRARY_PATH` in `/usr/lib/systemd/system/fprintd.service.d/goodix-533c.conf`, so `dnf upgrade` of Fedora's `libfprint` will not overwrite it.
 - **Poor match rate**: Press firmly and flat on the sensor during enrollment, lifting cleanly between scans (`fprintd-delete "$USER" && fprintd-enroll`).
 

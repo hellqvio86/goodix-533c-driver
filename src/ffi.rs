@@ -80,6 +80,16 @@ pub struct Goodix533cHandle {
     last_fdt_up_base: [u8; FDT_BASE_LEN],
 }
 
+fn format_testapp_hint(firmware: &str, err: impl std::fmt::Display) -> String {
+    if firmware.contains("TESTAPP") {
+        format!(
+            "{err} (firmware {firmware} is an unprovisioned factory image; provision once to GF5288_GM168SEC_APP_13016 — see README Troubleshooting)"
+        )
+    } else {
+        err.to_string()
+    }
+}
+
 impl Goodix533cHandle {
     /// Open and initialize a `Goodix533cHandle` over any `GoodixTransport` implementation.
     pub fn open_with_transport(usb: Box<dyn GoodixTransport>) -> Result<Self, (i32, String)> {
@@ -98,13 +108,13 @@ impl Goodix533cHandle {
             .read_otp()
             .map_err(|e| (GOODIX_533C_ERR_USB, e.to_string()))?;
         let mut calib = CalibrationParams::from_otp(&otp)
-            .map_err(|e| (GOODIX_533C_ERR_CAPTURE, e.to_string()))?;
+            .map_err(|e| (GOODIX_533C_ERR_CAPTURE, format_testapp_hint(&firmware, e)))?;
         let mut tls = match GoodixTlsSession::connect(&*usb, DEFAULT_PSK) {
             Ok(tls) => tls,
             Err(e) => {
                 // Sensor was reset/woken above; attempt best-effort sleep while preserving primary error.
                 let _ = usb.sleep_mode();
-                return Err((GOODIX_533C_ERR_TLS, e.to_string()));
+                return Err((GOODIX_533C_ERR_TLS, format_testapp_hint(&firmware, e)));
             }
         };
         let background = match calibrate(&*usb, &mut tls, &mut calib) {
