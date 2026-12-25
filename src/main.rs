@@ -55,6 +55,10 @@ enum CliAction {
         device: Option<(u8, u8)>,
         verbose: bool,
     },
+    Doctor {
+        device: Option<(u8, u8)>,
+        verbose: bool,
+    },
     Capture {
         device: Option<(u8, u8)>,
         wait_finger: bool,
@@ -332,6 +336,7 @@ fn print_usage() {
     println!("  probe                  List connected Goodix 53xc USB devices (default)");
     println!("  info                   Query firmware, PSK status, chip ID, and OTP");
     println!("  tls-test               Verify PSK and run live TLS 1.2 PSK handshake");
+    println!("  doctor                 Run read-only diagnostics on sensor & fprintd setup");
     println!("  capture-cal [OUT.pgm]  Capture background calibration frame (no finger)");
     println!("  capture [OUT.pgm]      Wait for finger and capture fingerprint PGM");
     println!("  provision --from-tod-so PATH");
@@ -432,6 +437,14 @@ where
             }
             Ok(CliAction::TlsTest { device, verbose })
         }
+        Some("doctor") => {
+            if positional.len() > 1 {
+                return Err(CliError::usage(
+                    "doctor does not accept positional arguments",
+                ));
+            }
+            Ok(CliAction::Doctor { device, verbose })
+        }
         Some("capture-cal") => {
             if positional.len() > 2 {
                 return Err(CliError::usage(
@@ -500,6 +513,7 @@ fn run() -> Result<(), CliError> {
         CliAction::Probe => cmd_probe(),
         CliAction::Info { device, verbose } => cmd_info(device, verbose),
         CliAction::TlsTest { device, verbose } => cmd_tls_test(device, verbose),
+        CliAction::Doctor { device, verbose } => cmd_doctor(device, verbose),
         CliAction::Capture {
             device,
             wait_finger,
@@ -524,6 +538,130 @@ fn run() -> Result<(), CliError> {
             force,
             verbose,
         } => cmd_provision(device, from_tod_so, yes_flash, force, verbose),
+    }
+}
+
+fn cmd_doctor(device: Option<(u8, u8)>, verbose: bool) -> Result<(), CliError> {
+    let mut failures = 0usize;
+
+    match find_devices() {
+        Ok(devices) if devices.is_empty() => {
+            println!("[FAIL] USB enumeration: no supported Goodix 53xc device found");
+            return Err(CliError::runtime(
+                "Doctor failed: no Goodix 53xc sensor detected.",
+            ));
+        }
+        Ok(devices) => {
+            println!(
+                "[PASS] USB enumeration: found {} device(s) (first {:04x}:{:04x} bus {:03} addr {:03})",
+                devices.len(),
+                devices[0].vendor_id,
+                devices[0].product_id,
+                devices[0].bus_number,
+                devices[0].device_address
+            );
+        }
+        Err(err) => {
+            println!("[FAIL] USB enumeration: {err}");
+            return Err(CliError::runtime("Doctor failed during USB enumeration."));
+        }
+    }
+
+    let dev = match open_device(device, verbose) {
+        Ok(dev) => {
+            println!("[PASS] USB open: claimed Goodix 53xc interface");
+            dev
+        }
+        Err(err) => {
+            println!("[FAIL] USB open: {}", err.message);
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = dev.nop() {
+        println!("[FAIL] MCU NOP (0x00): {err}");
+        failures += 1;
+    } else {
+        println!("[PASS] MCU NOP (0x00): ok");
+    }
+
+    match dev.firmware_version() {
+        Ok(fw) if fw.contains("TESTAPP") => {
+            println!("[WARN] Firmware (0xa8): {fw} (unprovisioned factory image; see README Troubleshooting)");
+        }
+        Ok(fw) => println!("[PASS] Firmware (0xa8): {fw}"),
+        Err(err) => {
+            println!("[FAIL] Firmware (0xa8): {err}");
+            failures += 1;
+        }
+    }
+
+    match verify_default_psk(&dev) {
+        Ok(()) => println!("[PASS] PSK hash (0xe4): matches factory all-zero PSK"),
+        Err(err) => {
+            println!("[FAIL] PSK hash (0xe4): {err}");
+            failures += 1;
+        }
+    }
+
+    match dev.reset_sensor(20) {
+        Ok(id) => println!("[PASS] Sensor reset (0xa2): ok (id={id:?})"),
+        Err(err) => {
+            println!("[FAIL] Sensor reset (0xa2): {err}");
+            failures += 1;
+        }
+    }
+
+    match dev.read_otp() {
+        Ok(otp) => match CalibrationParams::from_otp(&otp) {
+            Ok(calib) => println!(
+                "[PASS] OTP (0xa6): 32 bytes valid (tcode={:#x}, dac_h={:#x}, dac_l={:#x})",
+                calib.tcode, calib.dac_h, calib.dac_l
+            ),
+            Err(err) => {
+                println!("[FAIL] OTP (0xa6): {err}");
+                failures += 1;
+            }
+        },
+        Err(err) => {
+            println!("[FAIL] OTP (0xa6): {err}");
+            failures += 1;
+        }
+    }
+
+    match GoodixTlsSession::connect(&dev, DEFAULT_PSK) {
+        Ok(session) => {
+            println!("[PASS] TLS-PSK (0xd0): {}", session.cipher_info());
+            let _ = dev.sleep_mode();
+        }
+        Err(err) => {
+            println!("[FAIL] TLS-PSK (0xd0): {err}");
+            let _ = dev.sleep_mode();
+            failures += 1;
+        }
+    }
+
+    let fprintd_conf = [
+        "/usr/lib/systemd/system/fprintd.service.d/goodix-533c.conf",
+        "/etc/systemd/system/fprintd.service.d/goodix-533c.conf",
+    ]
+    .iter()
+    .find(|p| std::path::Path::new(p).exists())
+    .copied();
+    match fprintd_conf {
+        Some(path) => println!("[PASS] fprintd integration: {path}"),
+        None => println!(
+            "[WARN] fprintd integration: drop-in override not found (CLI-only or not installed)"
+        ),
+    }
+
+    if failures > 0 {
+        Err(CliError::runtime(format!(
+            "Doctor completed with {failures} failed check(s)."
+        )))
+    } else {
+        println!("Doctor: all required sensor checks passed.");
+        Ok(())
     }
 }
 
@@ -596,8 +734,22 @@ mod tests {
     fn parses_valid_commands_and_flags() {
         assert_eq!(parse(&[]).unwrap(), CliAction::Probe);
         assert_eq!(
+            parse(&["--device", "1:3", "doctor", "-v"]).unwrap(),
+            CliAction::Doctor {
+                device: Some((1, 3)),
+                verbose: true,
+            }
+        );
+        assert_eq!(
             parse(&["--device", "1:3", "info", "-v"]).unwrap(),
             CliAction::Info {
+                device: Some((1, 3)),
+                verbose: true,
+            }
+        );
+        assert_eq!(
+            parse(&["--device", "1:3", "doctor", "-v"]).unwrap(),
+            CliAction::Doctor {
                 device: Some((1, 3)),
                 verbose: true,
             }
@@ -612,6 +764,13 @@ mod tests {
                 out_path: PathBuf::from("out.pgm"),
                 verbose: false,
                 force: true,
+            }
+        );
+        assert_eq!(
+            parse(&["--device", "1:3", "doctor", "-v"]).unwrap(),
+            CliAction::Doctor {
+                device: Some((1, 3)),
+                verbose: true,
             }
         );
         assert_eq!(

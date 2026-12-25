@@ -40,9 +40,12 @@ Open-source **Rust** Linux driver, CLI, C-ABI shared library (`libgoodix_533c.so
 
 ## 6. Verification & Release Workflow
 
+Run `make doctor` in a fresh environment or when diagnosing build/CI/test issues (checks Rust toolchain, `Cargo.lock` `--locked` sync, container tool, `cc`, and whether a live `27c6:533c` sensor is attached — note `tests/scripted_capture.rs` has a no-hardware `goodix_533c_open().is_null()` assertion that fails when live `27c6:533c` hardware is attached). For live sensor/host diagnostics, run `cargo run -- doctor` (strictly read-only).
+
 Run before every commit:
 
 ```bash
+make doctor
 make check
 # Runs:
 #   cargo fmt --all -- --check

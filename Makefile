@@ -2,7 +2,7 @@ include packaging/pins.env
 
 CONTAINER_TOOL ?= docker
 
-.PHONY: fmt fmt-check lint test check build release rpm deb packages libfprint-fedora libfprint-debian install-libfprint-fedora uninstall-libfprint-fedora clean
+.PHONY: fmt fmt-check lint test check doctor build release rpm deb packages libfprint-fedora libfprint-debian install-libfprint-fedora uninstall-libfprint-fedora clean
 
 fmt:
 	cargo fmt
@@ -17,6 +17,25 @@ test:
 	cargo test --all-targets
 
 check: fmt-check lint test
+
+doctor:
+	@echo "==> Toolchain"
+	@rustc --version
+	@cargo --version
+	@cargo fmt --version
+	@cargo clippy --version
+	@echo "==> Cargo.lock sync (--locked)"
+	@cargo metadata --locked --format-version 1 >/dev/null
+	@echo "[PASS] Cargo.lock is in sync"
+	@echo "==> Container & C build tools"
+	@command -v $(CONTAINER_TOOL) >/dev/null 2>&1 && echo "[PASS] $(CONTAINER_TOOL) found" || echo "[WARN] $(CONTAINER_TOOL) not found (needed for rpm/deb/libfprint builds)"
+	@command -v cc >/dev/null 2>&1 && echo "[PASS] cc found" || echo "[WARN] cc not found"
+	@echo "==> USB hardware presence"
+	@if command -v lsusb >/dev/null 2>&1 && lsusb -d 27c6:533c >/dev/null 2>&1; then \
+		echo "[INFO] Live 27c6:533c sensor attached (note: scripted_capture no-hardware assertion expects no live device)"; \
+	else \
+		echo "[INFO] No live 27c6:533c sensor attached"; \
+	fi
 
 build:
 	cargo build
