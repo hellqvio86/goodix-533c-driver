@@ -217,8 +217,11 @@ fn cmd_tls_test(device: Option<(u8, u8)>, verbose: bool) -> Result<(), CliError>
         .map_err(|err| CliError::runtime(format!("Sensor reset failed: {err}")))?;
 
     vlog(verbose, "Starting in-process TLS 1.2 PSK server handshake");
-    let session = GoodixTlsSession::connect(&dev, DEFAULT_PSK)
-        .map_err(|err| CliError::runtime(format!("TLS-PSK handshake failed: {err}")))?;
+    let session = GoodixTlsSession::connect(&dev, DEFAULT_PSK).map_err(|err| {
+        CliError::runtime(format!(
+            "TLS-PSK handshake failed: {err} (if `info` reports `TESTAPP` firmware, the sensor is unprovisioned — see README Troubleshooting)"
+        ))
+    })?;
     println!("TLS-PSK handshake SUCCEEDED: {}", session.cipher_info());
     Ok(())
 }

@@ -1,0 +1,73 @@
+---
+name: Bug report
+description: Report a bug, hardware compatibility issue, or fprintd failure.
+title: "[BUG] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before opening an issue, please run **`goodix-533c-driver doctor`** (read-only) and check the
+        [README Troubleshooting section](https://github.com/hellqvio86/goodix-533c-driver#troubleshooting)
+        — especially if your sensor reports `TESTAPP` firmware or `OTP checksum mismatch`.
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Laptop / Hardware Model
+      description: e.g. Dell XPS 13 9300, BIOS version
+      placeholder: Dell XPS 13 9300, BIOS 1.28.1
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: OS & Kernel
+      placeholder: Fedora 45, kernel 7.3.x
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Package / Driver Version
+      placeholder: goodix-533c-driver 0.3.8
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happens?
+      description: Describe the issue and any steps to reproduce it (e.g. `fprintd-enroll` error).
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: Output of `goodix-533c-driver doctor`
+      description: Read-only diagnostic output (firmware version, PSK status, OTP, chip ID, fprintd check).
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: info_output
+    attributes:
+      label: Output of `goodix-533c-driver info` / `tls-test`
+      description: Optional extra output if `doctor` did not cover the failure.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checks
+      options:
+        - label: I checked the README Troubleshooting section (including `TESTAPP` / unprovisioned sensor notes).
+          required: false
+        - label: I did NOT attach proprietary vendor blobs (`.so`, `.deb`, firmware dumps).
+          required: true
