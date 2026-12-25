@@ -11,6 +11,8 @@
 
 ✅ **Working end-to-end on Fedora 45 (KDE Plasma 6)**: `fprintd-enroll`, `fprintd-verify`, KDE Settings enrollment, lock screen unlock, and `sudo` PAM authentication.
 
+> **Disclaimer:** This is an independent community project provided **"as is"**, with **no warranty** and **no official support**. Use at your own risk.
+
 ---
 
 ## ✨ Features & Architecture
@@ -207,7 +209,7 @@ make fmt
 
 ## 📄 License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). Provided **"as is"**, without warranty of any kind or official support — use at your own risk.
 
 <p align="right">
   <a href="https://www.buymeacoffee.com/olofhellqvc">
