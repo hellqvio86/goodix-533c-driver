@@ -11,6 +11,7 @@ Open-source **Rust** Linux driver, CLI, C-ABI shared library (`libgoodix_533c.so
 - **Hardware flash safety**: NEVER send flash-erase (`0xa4` `MCU_ERASE_APP`), PSK-write (`0xe0` `PRESET_PSK_WRITE_R`), firmware-update (`0xf0` `WRITE_FIRMWARE`), or sensor-register-write (`0x80`) commands to live hardware without explicit user approval. `encode_mcu_message` enforces `ALLOWED_OPCODES` in code (`src/protocol.rs`); see [notes/protocol.md](notes/protocol.md) for the authoritative opcode table. This driver is read-only against sensor flash and verifies the factory all-zero PSK hash (`0xe4`) before starting TLS.
 - **No proprietary blobs**: NEVER commit vendor `.deb`, `.so`, firmware dumps, or reverse-engineered binaries. Keep local scratch inspection files inside gitignored `blob/`.
 - **Clean-room documentation**: Keep protocol specifications self-contained in `notes/protocol.md` so future work does not depend on proprietary binaries.
+- **No direct pushes to `main` (PRs only)**: Only humans push directly to `main`. All agent and contributor changes must be committed on a feature branch and submitted via a Pull Request.
 
 ## 3. Rust Best Practices
 
@@ -66,4 +67,4 @@ When cutting a release:
 1. Bump `version` in `Cargo.toml`.
 2. Add a `## [<version>] - YYYY-MM-DD` entry in `CHANGELOG.md` (this drives both the RPM `%changelog` and GitHub Release notes).
 3. Run `make check` (this also updates `Cargo.lock` for `--locked` container builds).
-4. Commit and push to `main` — `.github/workflows/ci.yml` automatically builds RPM, DEB, and the Fedora `libfprint` tarball and publishes a GitHub Release with `SHA256SUMS.txt`.
+4. Merge/push to `main` (humans only; agents must open a PR) — `.github/workflows/ci.yml` automatically builds RPM, DEB, and the Fedora `libfprint` tarball and publishes a GitHub Release with `SHA256SUMS.txt`.
