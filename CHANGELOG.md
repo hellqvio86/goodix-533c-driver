@@ -3,6 +3,12 @@
 All notable changes to `goodix-533c-driver` are documented in this file.
 This file drives both the RPM `%changelog` (via `packaging/sync-changelog.py`) and GitHub Release notes.
 
+## [0.3.8] - 2026-12-25
+- Document Dell XPS 13 9300 (`GF5288_GM168_TESTAPP_10016` -> `GF5288_GM168SEC_APP_13016`) provisioning workaround and add general no-warranty/no-support disclaimer in `README.md`.
+- Add `TESTAPP` / `OTP checksum mismatch` diagnostic hints in CLI (`info`, `capture`) and FFI (`open_with_transport`).
+- Document `0xa4`/`0xf0`/`0xf4` provisioning flow in `notes/binary-analysis.md` and `notes/protocol.md`.
+- Add experimental opt-in `provision --from-tod-so <path> [--yes-flash]` CLI subcommand (dry-run by default; `--yes-flash` is untested on live `TESTAPP` hardware, use at own risk).
+
 ## [0.3.7] - 2026-12-12
 - Publish GPG-signed DNF (Fedora) and APT (Debian/Ubuntu) package repositories via GitHub Pages (`packaging/build-mirror.sh` + `publish-mirror` CI job).
 - Document DNF and APT mirror installation commands in `README.md`.
