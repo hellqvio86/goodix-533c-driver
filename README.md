@@ -189,6 +189,24 @@ make fmt
 - **Distro `libfprint` stays untouched**: `goodix-533c-driver` scopes its patched `libfprint-2.so.2.0.0` to `fprintd.service` via `LD_LIBRARY_PATH` in `/usr/lib/systemd/system/fprintd.service.d/goodix-533c.conf`, so `dnf upgrade` of Fedora's `libfprint` will not overwrite it.
 - **Poor match rate**: Press firmly and flat on the sensor during enrollment, lifting cleanly between scans (`fprintd-delete "$USER" && fprintd-enroll`).
 
+### Quick Guide: Downloading & Provisioning a `TESTAPP` Sensor
+
+If `sudo goodix-533c-driver doctor` reports `TESTAPP` firmware (e.g. `GF5288_GM168_TESTAPP_10016`) or `OTP checksum mismatch`, your sensor shipped in an unprovisioned factory state (seen in [#15](https://github.com/hellqvio86/goodix-533c-driver/issues/15)) and needs a **one-time** update to `GF5288_GM168SEC_APP_13016`.
+
+Use the helper script [`bin/provision-testapp.sh`](bin/provision-testapp.sh), which downloads the official Dell/Canonical `libfprint-2-tod1-goodix` `0.0.6` `.deb` over HTTP, **verifies its SHA-256** (`b921e155fd35b06341a453b9c6f6c4c7101f199aee314403826c517156a4b038`), and extracts `libfprint-tod-goodix-53xc-0.0.6.so`:
+
+```bash
+# 1. Dry-run: download, verify SHA-256, extract, and validate the firmware (no USB writes)
+./bin/provision-testapp.sh
+
+# 2. Extract the .so if you want to run Goodix's TOD driver once (confirmed working in #15)
+./bin/provision-testapp.sh --extract-only /tmp/goodix-tod
+```
+
+- **Confirmed working path (Method 1):** Run `libfprint-tod-goodix-53xc-0.0.6.so` once against `fprintd` via `LD_LIBRARY_PATH` + `FP_TOD_DRIVERS_DIR` (nothing installed system-wide), trigger `fprintd-list "$USER"`, then restart `fprintd` and verify with `sudo goodix-533c-driver doctor`.
+- **Dual-boot path (Method 2):** Boot Windows once and open Sign-in options → Fingerprint recognition, then reboot into Linux.
+- **Experimental CLI path (Method 3, use at your own risk):** `sudo ./bin/provision-testapp.sh --yes-flash` (currently sends `0xa4` → `0xf0` → `0xf4` without the `0xe0` PSK write seen in `#15`).
+
 ---
 
 ## 🗂️ Project Layout
