@@ -189,6 +189,56 @@ make fmt
 - **Distro `libfprint` stays untouched**: `goodix-533c-driver` scopes its patched `libfprint-2.so.2.0.0` to `fprintd.service` via `LD_LIBRARY_PATH` in `/usr/lib/systemd/system/fprintd.service.d/goodix-533c.conf`, so `dnf upgrade` of Fedora's `libfprint` will not overwrite it.
 - **Poor match rate**: Press firmly and flat on the sensor during enrollment, lifting cleanly between scans (`fprintd-delete "$USER" && fprintd-enroll`).
 
+### Provisioning a `TESTAPP` / Unprovisioned Sensor (One-Time HOWTO)
+
+Some laptops (e.g. certain Dell XPS 13 9300 units in [#15](https://github.com/hellqvio86/goodix-533c-driver/issues/15)) ship with **`GF5288_GM168_TESTAPP_10016`**, an empty OTP calibration block, and an uninitialized TLS key. Check first with:
+
+```bash
+sudo goodix-533c-driver doctor
+```
+
+If it reports `TESTAPP` firmware and/or `OTP checksum mismatch`, run **one** of the following **once** to move the sensor to `GF5288_GM168SEC_APP_13016`:
+
+#### Method 1: Goodix TOD driver (confirmed working in [#15](https://github.com/hellqvio86/goodix-533c-driver/issues/15))
+
+Runs Goodix's `libfprint-tod-goodix` 53xc `0.0.6` **temporarily** against `fprintd` with nothing installed system-wide:
+
+1. Build or obtain `libfprint-tod` (`v1.95.2+tod1`) and `libfprint-tod-goodix-53xc-0.0.6.so` (for example via [guiand888/goodix-533c-fingerprint](https://github.com/guiand888/goodix-533c-fingerprint)).
+2. Stop the system `fprintd` and launch it temporarily pointing at those directories:
+   ```bash
+   sudo systemctl stop fprintd
+   sudo LD_LIBRARY_PATH=/path/to/libfprint-tod-lib \
+        FP_TOD_DRIVERS_DIR=/path/to/tod-drivers \
+        /usr/libexec/fprintd
+   ```
+3. In a second terminal, trigger initialization once (this flashes `GF5288_GM168SEC_APP_13016`, writes the PSK via `0xe0`, and re-enumerates the sensor):
+   ```bash
+   fprintd-list "$USER"
+   ```
+4. Stop the temporary `fprintd` (`Ctrl+C`), restart the normal service, and verify with `goodix-533c-driver`:
+   ```bash
+   sudo systemctl restart fprintd
+   sudo goodix-533c-driver doctor
+   sudo goodix-533c-driver tls-test
+   fprintd-enroll
+   ```
+
+#### Method 2: Windows Hello (dual-boot)
+
+Boot Windows once and open Sign-in options → Fingerprint recognition so the official Goodix driver provisions the sensor, then reboot into Linux and run `sudo goodix-533c-driver doctor`.
+
+#### Method 3: Experimental built-in CLI (`provision`, use at your own risk)
+
+```bash
+# Dry-run first (no USB writes)
+goodix-533c-driver provision --from-tod-so /path/to/libfprint-tod-goodix-53xc-0.0.6.so
+
+# Only if you accept the risk (untested on live TESTAPP hardware):
+sudo goodix-533c-driver provision --from-tod-so /path/to/libfprint-tod-goodix-53xc-0.0.6.so --yes-flash
+```
+
+> **Note:** `provision --from-tod-so` is still experimental and currently performs `0xa4` → `0xf0` → `0xf4` without the `0xe0` PSK write seen in `#15`. Prefer Method 1 or Method 2 until tested on live `TESTAPP` hardware.
+
 ---
 
 ## 🗂️ Project Layout
