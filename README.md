@@ -257,9 +257,10 @@ sudo goodix-533c-driver provision --from-tod-so /path/to/libfprint-tod-goodix-53
 
 ---
 
-## 📄 License
+## 📄 License & Third-Party Binary Notice
 
-Licensed under the [MIT License](LICENSE). Provided **"as is"**, without warranty of any kind or official support — use at your own risk.
+- **This repository's source code** (`src/`, `libfprint/`, `packaging/`, `bin/`, docs) is licensed under the [MIT License](LICENSE). Provided **"as is"**, without warranty of any kind or official support — use at your own risk.
+- **Vendored Goodix binary (`vendor/libfprint-tod-goodix-53xc-0.0.6.so`)**: Proprietary software belonging to **Shenzhen Goodix Technology Co., Ltd.** (originally distributed via Dell/Canonical's Ubuntu OEM archive as `libfprint-2-tod1-goodix 0.0.6`). It is **not** covered by the MIT license and is kept solely so users with unprovisioned `TESTAPP` sensors can perform a one-time provisioning even if upstream archives go offline. If you are a rights holder and want this file removed, please contact us and we will remove it promptly.
 
 <p align="right">
   <a href="https://www.buymeacoffee.com/olofhellqvc">
